@@ -62,9 +62,11 @@ func TestScannerHTTPSubscriptionThroughOrderSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	sub := paymentSubscriptions{feed: client}
-	if err = sub.ensure(net, wallet); err != nil {
+	release, err := sub.acquire(net, wallet)
+	if err != nil {
 		t.Fatal(err)
 	}
+	release()
 	// An outstanding invoice must still settle after both admin operations
 	// and after the gateway rebuilds its subscription from an empty cache.
 	if err := data.ChangeWalletAddressStatus(receiving.ID, mdb.TokenStatusDisable); err != nil {
@@ -82,7 +84,9 @@ func TestScannerHTTPSubscriptionThroughOrderSettlement(t *testing.T) {
 	}
 	// Two transactions touch this wallet. Only the second contains an incoming transfer.
 	amounts := []string{strings.Repeat("0", 63) + "1", fmt.Sprintf("%064x", 1_000_000)}
+	var rpcCalls atomic.Int32
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpcCalls.Add(1)
 		var req struct {
 			ID     json.RawMessage
 			Method string
@@ -124,6 +128,9 @@ func TestScannerHTTPSubscriptionThroughOrderSettlement(t *testing.T) {
 	defer source.Close()
 	if _, err = store.Pump(ctx, cfg, source); err != nil {
 		t.Fatal(err)
+	}
+	if rpcCalls.Load() == 0 {
+		t.Fatal("pending payment did not read the chain")
 	}
 	for _, tc := range []struct {
 		id     string
@@ -476,4 +483,110 @@ func TestPaymentWatchesRetainOutstandingOnChainOrders(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(primary)
+}
+
+func TestPaymentWatchSleepsBetweenInvoices(t *testing.T) {
+	defer testutil.SetupTestDatabases(t)()
+	ctx := t.Context()
+	const network = mdb.NetworkEthereum
+	const address = "0x1111111111111111111111111111111111111111"
+	if _, err := data.AddWalletAddressWithNetwork(network, address); err != nil {
+		t.Fatal(err)
+	}
+	store, err := scanner.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var tip int64 = 100
+	var headReads int
+	scanner.ConfigureNetworks(store, map[string]scanner.Network{network: {Name: network}}, func(context.Context, string) (int64, error) {
+		headReads++
+		return tip, nil
+	})
+	// An upgraded scanner may already hold a v2.1.7 wallet-wide subscription.
+	watch := scanner.Watch{Network: network, Address: address}
+	if _, err := store.Subscribe(ctx, paymentConsumer, []scanner.Watch{watch}); err != nil {
+		t.Fatal(err)
+	}
+	sub := paymentSubscriptions{feed: store, embedded: true}
+	refresh := func(wantActive bool) {
+		t.Helper()
+		if err := sub.refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if store.Watching(network) != wantActive {
+			t.Fatalf("watch active = %v, want %v", store.Watching(network), wantActive)
+		}
+	}
+	var blockRPCs atomic.Int32
+	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage
+			Method string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		// Opening the fixture adapter verifies its chain identity once.
+		if req.Method == "eth_chainId" {
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "0x1"})
+			return
+		}
+		blockRPCs.Add(1)
+		http.Error(w, "idle scanner reached the RPC endpoint", http.StatusInternalServerError)
+	}))
+	defer rpc.Close()
+	cfg := scanner.Network{Name: network, Protocol: "http", URL: rpc.URL}
+	source, err := scanner.NewSource(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	checkIdle := func() {
+		t.Helper()
+		refresh(false)
+		for range 3 {
+			if worked, err := store.Pump(ctx, cfg, source); err != nil || worked {
+				t.Fatalf("idle scanner worked=%v err=%v", worked, err)
+			}
+		}
+		if blockRPCs.Load() != 0 {
+			t.Fatalf("idle block RPC calls: %d", blockRPCs.Load())
+		}
+	}
+	checkIdle()
+	beforeIdle := headReads
+	tip += 1000
+	checkIdle()
+	if headReads != beforeIdle {
+		t.Fatal("idle wallet queried the head")
+	}
+	acquire := func() func() {
+		t.Helper()
+		done, err := sub.acquire(network, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return done
+	}
+	first, second := acquire(), acquire()
+	first() // One failed checkout must not cancel a concurrent allocation.
+	refresh(true)
+	order := &mdb.Orders{TradeId: "new-invoice", OrderId: "merchant", Network: network, Token: "USDT",
+		Status: mdb.StatusWaitPay, ReceiveAddress: address, ActualAmount: 1}
+	if err := dao.Mdb.Create(order).Error; err != nil {
+		t.Fatal(err)
+	}
+	second()
+	refresh(true)
+	receipt, err := store.Subscribe(ctx, paymentConsumer, []scanner.Watch{watch})
+	if err != nil || len(receipt.Registrations) != 1 || receipt.Registrations[0].FromHeight != tip+1 {
+		t.Fatalf("cold registration = %+v, err = %v", receipt, err)
+	}
+	if err := data.ExpireOrderByTradeId(order.TradeId); err != nil {
+		t.Fatal(err)
+	}
+	checkIdle()
 }
