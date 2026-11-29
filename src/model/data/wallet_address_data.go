@@ -133,17 +133,16 @@ func GetAvailableWalletAddress() ([]mdb.WalletAddress, error) {
 	return WalletAddressList, err
 }
 
-// PaymentWatchAddresses reads the full scanner subscription from one database
-// snapshot. Orders remain payable after their wallet is disabled or deleted.
+// PaymentWatchAddresses reads the scanner subscription from one database
+// snapshot. Only active on-chain orders keep an address watched; the order
+// flow registers a newly allocated address before the order row is committed.
 func PaymentWatchAddresses() ([]scanner.Watch, error) {
-	wallets := dao.Mdb.Model(&mdb.WalletAddress{}).Select("network, address").
-		Where("status = ?", mdb.TokenStatusEnable)
 	orders := dao.Mdb.Model(&mdb.Orders{}).Select("network, receive_address AS address").
 		Where("status IN ?", []int{mdb.StatusWaitPay, mdb.StatusConfirming}).
 		Where("(pay_provider IS NULL OR pay_provider IN ?)", []string{"", mdb.PaymentProviderOnChain}).
 		Where("receive_address <> '' AND token <> '' AND actual_amount > 0")
 	var watches []scanner.Watch
-	err := dao.Mdb.Raw("? UNION ?", wallets, orders).Scan(&watches).Error
+	err := dao.Mdb.Raw("?", orders).Scan(&watches).Error
 	return watches, err
 }
 

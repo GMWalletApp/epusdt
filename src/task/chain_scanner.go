@@ -30,7 +30,7 @@ func (p *paymentSubscriptions) refresh(ctx context.Context) error {
 	return p.syncLocked(ctx)
 }
 
-func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
+func (p *paymentSubscriptions) syncLocked(ctx context.Context, extra ...scanner.Watch) error {
 	addresses, err := data.PaymentWatchAddresses()
 	if err != nil {
 		return err
@@ -61,6 +61,20 @@ func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
 			seen[w] = true
 		}
 	}
+	for _, w := range extra {
+		if w.Network == mdb.NetworkXLayer || !enabled[w.Network] {
+			continue
+		}
+		a, e := scanner.Canonical(w.Network, w.Address)
+		if e != nil {
+			return e
+		}
+		w.Address = a
+		if !seen[w] {
+			watches = append(watches, w)
+			seen[w] = true
+		}
+	}
 	receipt, err := p.feed.Subscribe(ctx, paymentConsumer, watches)
 	if err != nil {
 		return err
@@ -82,7 +96,7 @@ func (p *paymentSubscriptions) ensure(network, address string) error {
 	_, remote := p.feed.(scanner.Client)
 	if !p.registered[w] || remote {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err = p.syncLocked(ctx)
+		err = p.syncLocked(ctx, w)
 		cancel()
 	}
 	registered := p.registered[w]

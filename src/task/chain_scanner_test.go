@@ -477,3 +477,37 @@ func TestPaymentWatchesRetainOutstandingOnChainOrders(t *testing.T) {
 	}
 	check(primary)
 }
+
+func TestPaymentWatchesSkipIdleWalletsUntilOrderAllocation(t *testing.T) {
+	defer testutil.SetupTestDatabases(t)()
+	ctx := context.Background()
+	const network = mdb.NetworkEthereum
+	address := "0x" + strings.Repeat("12", 20)
+	if _, err := data.AddWalletAddressWithNetwork(network, address); err != nil {
+		t.Fatal(err)
+	}
+	store, err := scanner.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	scanner.ConfigureNetworks(store, map[string]scanner.Network{network: {Name: network}}, func(context.Context, string) (int64, error) {
+		return 10, nil
+	})
+	if err := store.SeedCursor(ctx, network, 10); err != nil {
+		t.Fatal(err)
+	}
+	sub := paymentSubscriptions{feed: store}
+	if err := sub.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sub.registered) != 0 {
+		t.Fatalf("idle wallet remains subscribed: %v", sub.registered)
+	}
+	if err := sub.ensure(network, address); err != nil {
+		t.Fatal(err)
+	}
+	if !sub.registered[scanner.Watch{Network: network, Address: address}] {
+		t.Fatalf("new order address was not subscribed: %v", sub.registered)
+	}
+}
