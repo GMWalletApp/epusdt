@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 
@@ -22,6 +23,8 @@ type paymentSubscriptions struct {
 	mu         sync.Mutex
 	feed       scanner.Feed
 	registered map[scanner.Watch]bool
+	allocating map[scanner.Watch]int
+	embedded   bool
 }
 
 func (p *paymentSubscriptions) refresh(ctx context.Context) error {
@@ -43,6 +46,9 @@ func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
 	for _, c := range chains {
 		enabled[c.Network] = true
 	}
+	for w := range p.allocating {
+		addresses = append(addresses, w)
+	}
 	watches := make([]scanner.Watch, 0, len(addresses))
 
 	seen := make(map[scanner.Watch]bool, len(addresses))
@@ -61,8 +67,14 @@ func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
 			seen[w] = true
 		}
 	}
+	// This process exclusively owns the embedded consumer. Reconcile once on
+	// startup to retire persisted watches from earlier versions.
+	if p.embedded && p.registered != nil && maps.Equal(p.registered, seen) {
+		return nil
+	}
 	receipt, err := p.feed.Subscribe(ctx, paymentConsumer, watches)
 	if err != nil {
+		p.registered = nil
 		return err
 	}
 	p.registered = make(map[scanner.Watch]bool, len(receipt.Registrations))
@@ -72,28 +84,41 @@ func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
 	return nil
 }
 
-func (p *paymentSubscriptions) ensure(network, address string) error {
+// Keep the selected address subscribed across reconciliation until the invoice
+// transaction commits or the caller abandons this allocation.
+func (p *paymentSubscriptions) acquire(network, address string) (func(), error) {
 	a, err := scanner.Canonical(network, address)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	w := scanner.Watch{Network: network, Address: a}
 	p.mu.Lock()
-	_, remote := p.feed.(scanner.Client)
-	if !p.registered[w] || remote {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err = p.syncLocked(ctx)
-		cancel()
+	defer p.mu.Unlock()
+	if p.allocating == nil {
+		p.allocating = make(map[scanner.Watch]int)
 	}
-	registered := p.registered[w]
-	p.mu.Unlock()
-	if err != nil {
-		return err
+	p.allocating[w]++
+	drop := func() {
+		p.allocating[w]--
+		if p.allocating[w] == 0 {
+			delete(p.allocating, w)
+		}
 	}
-	if !registered {
-		return errors.New("payment address is not registered with ChainScanner")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.syncLocked(ctx); err != nil {
+		drop()
+		return nil, err
 	}
-	return nil
+	if !p.registered[w] {
+		drop()
+		return nil, errors.New("payment address is not registered with ChainScanner")
+	}
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		drop()
+	}, nil
 }
 
 func consumeQueue(ctx context.Context, network string, feed scanner.Feed, next func() (*scanner.Delivery, error)) {

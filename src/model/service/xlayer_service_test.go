@@ -413,10 +413,13 @@ func TestSwitchToXLayerFromCashierWithoutScanner(t *testing.T) {
 	}
 	set(mdb.SettingKeyXLayerAllowTokens, "USDT0", mdb.SettingTypeString)
 
-	oldWatch := EnsurePaymentWatch
-	EnsurePaymentWatch = func(string, string) error { t.Fatal("hosted checkout attempted a scanner subscription"); return nil }
+	oldWatch := AcquirePaymentWatch
+	AcquirePaymentWatch = func(string, string) (func(), error) {
+		t.Fatal("hosted checkout attempted a scanner subscription")
+		return nil, nil
+	}
 	oldFactory := http_client.ClientFactory
-	t.Cleanup(func() { EnsurePaymentWatch = oldWatch; http_client.ClientFactory = oldFactory })
+	t.Cleanup(func() { AcquirePaymentWatch = oldWatch; http_client.ClientFactory = oldFactory })
 	const checkoutURL = "https://web3.okx.com/pay/checkout/test"
 	requests := 0
 	http_client.ClientFactory = func() *resty.Client {

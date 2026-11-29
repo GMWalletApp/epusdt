@@ -67,7 +67,7 @@ func Start() (config.ScannerConnection, func()) {
 	}
 	if err != nil {
 		diagnostics.Record(diagnostics.Event{Event: "scanner.start", Outcome: "unavailable"})
-		service.EnsurePaymentWatch = func(string, string) error { return err }
+		service.AcquirePaymentWatch = func(string, string) (func(), error) { return nil, err }
 		log.Sugar.Errorf("[ChainScanner] %v", err)
 	}
 	return connection, stop
@@ -105,8 +105,8 @@ func startPaymentFeed(ctx context.Context, workers *sync.WaitGroup, connection c
 	client := scanner.Client{URL: url, Token: token}
 	verifier := newTransactionClient(client)
 	service.LookupPaymentTransaction = verifier.full
-	subscriptions := &paymentSubscriptions{feed: client}
-	service.EnsurePaymentWatch = subscriptions.ensure
+	subscriptions := &paymentSubscriptions{feed: client, embedded: connection.Embedded}
+	service.AcquirePaymentWatch = subscriptions.acquire
 	for range 4 {
 		workers.Go(func() { service.RunPaymentConfirmations(ctx, client, verifier.automatic) })
 	}
