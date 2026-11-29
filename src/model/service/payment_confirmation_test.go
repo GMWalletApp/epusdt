@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,39 @@ import (
 	"github.com/dromara/carbon/v2"
 	"github.com/tidwall/gjson"
 )
+
+func TestIndependentHexTransactionIDCaseDifferencesAreAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name, network, fixture, idPath, heightPath, timePath string
+	}{
+		{name: "tron", network: mdb.NetworkTron, fixture: "tron-native.json", idPath: "transaction.txID", heightPath: "receipt.blockNumber", timePath: "receipt.blockTimeStamp"},
+		{name: "aptos", network: mdb.NetworkAptos, fixture: "aptos.json", idPath: "hash", heightPath: "version", timePath: "timestamp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile("../../../chainscanner/internal/chains/testdata/strict/" + tc.fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := gjson.GetBytes(raw, tc.idPath).String()
+			e := scanner.Activity{
+				Network: tc.network,
+				TxID:    id,
+				Height:  gjson.GetBytes(raw, tc.heightPath).Int(),
+				TimeMS:  gjson.GetBytes(raw, tc.timePath).Int(),
+			}
+			if tc.network == mdb.NetworkAptos {
+				e.TimeMS /= 1000
+			}
+			independent := bytes.ReplaceAll(raw, []byte(id), []byte(strings.ToUpper(id)))
+			if bytes.Equal(independent, raw) {
+				t.Fatal("fixture transaction id was not changed")
+			}
+			if _, err := manualLookupActivity(e, independent); err != nil {
+				t.Fatalf("manualLookupActivity() rejected case-only transaction id difference: %v", err)
+			}
+		})
+	}
+}
 
 func TestFailedIndependentEVMReceiptMovesOrderToReview(t *testing.T) {
 	defer testutil.SetupTestDatabases(t)()

@@ -55,11 +55,11 @@ func manualLookupActivity(e scanner.Activity, raw json.RawMessage) (scanner.Acti
 		if status := v.Get("receipt.receipt.result").String(); status != "" && status != "SUCCESS" {
 			return e, invalid
 		}
-		if v.Get("transaction.txID").String() != e.TxID || v.Get("receipt.id").String() != e.TxID || !v.Get("receipt.blockNumber").Exists() || v.Get("receipt.blockNumber").Int() != e.Height || v.Get("receipt.blockTimeStamp").Int() != e.TimeMS {
+		if !strings.EqualFold(v.Get("transaction.txID").String(), e.TxID) || !strings.EqualFold(v.Get("receipt.id").String(), e.TxID) || !v.Get("receipt.blockNumber").Exists() || v.Get("receipt.blockNumber").Int() != e.Height || v.Get("receipt.blockTimeStamp").Int() != e.TimeMS {
 			return e, invalid
 		}
 	case e.Network == "aptos":
-		if v.Get("hash").String() != e.TxID || !v.Get("success").Bool() || v.Get("version").Int() != e.Height || v.Get("timestamp").Int()/1000 != e.TimeMS {
+		if !strings.EqualFold(v.Get("hash").String(), e.TxID) || !v.Get("success").Bool() || v.Get("version").Int() != e.Height || v.Get("timestamp").Int()/1000 != e.TimeMS {
 			return e, invalid
 		}
 	case e.Network == "sui":
