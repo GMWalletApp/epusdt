@@ -36,6 +36,9 @@ func (c Client) request(ctx context.Context, method, path string, data any, out 
 	if res.StatusCode == 204 {
 		return nil
 	}
+	if res.StatusCode == http.StatusNotFound && path == "/v1/subscriptions/reconcile" {
+		return errReconcileUnsupported
+	}
 	if res.StatusCode == 409 {
 		return ErrCursorNotReady
 	}
@@ -65,6 +68,25 @@ func (c Client) Subscribe(ctx context.Context, _ string, w []Watch) (Subscriptio
 	err := c.request(ctx, "PUT", "/v1/subscriptions", w, &result)
 	if err == nil && (result.Registrations == nil || result.Terminations == nil) {
 		return result, errors.New("invalid subscription receipt")
+	}
+	return result, err
+}
+
+var errReconcileUnsupported = errors.New("scanner does not support independent reconciliation")
+
+// Reconcile falls back to atomic replacement on older standalone scanners.
+func (c Client) Reconcile(ctx context.Context, consumer string, w []Watch) (Reconciliation, error) {
+	if w == nil {
+		w = []Watch{}
+	}
+	var result Reconciliation
+	err := c.request(ctx, "PUT", "/v1/subscriptions/reconcile", w, &result)
+	if errors.Is(err, errReconcileUnsupported) {
+		receipt, err := c.Subscribe(ctx, consumer, w)
+		return Reconciliation{Registrations: receipt.Registrations}, err
+	}
+	if err == nil && (result.Registrations == nil || result.RetryNetworks == nil) {
+		return result, errors.New("invalid reconciliation response")
 	}
 	return result, err
 }

@@ -590,3 +590,54 @@ func TestPaymentWatchSleepsBetweenInvoices(t *testing.T) {
 	}
 	checkIdle()
 }
+
+func TestUpgradeRetriesOnlyUnresolvedPaymentWatches(t *testing.T) {
+	defer testutil.SetupTestDatabases(t)()
+	ctx := t.Context()
+	store, err := scanner.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const healthy = mdb.NetworkEthereum
+	const offline = mdb.NetworkPolygon
+	const oldAddress = "0x1111111111111111111111111111111111111111"
+	const newAddress = "0x2222222222222222222222222222222222222222"
+	var outage atomic.Bool
+	scanner.ConfigureNetworks(store, map[string]scanner.Network{healthy: {Name: healthy}, offline: {Name: offline}}, func(_ context.Context, network string) (int64, error) {
+		if outage.Load() && network == offline {
+			return 0, fmt.Errorf("offline")
+		}
+		return 100, nil
+	})
+	legacy := []scanner.Watch{{Network: healthy, Address: oldAddress}, {Network: offline, Address: oldAddress}}
+	if _, err := store.Subscribe(ctx, paymentConsumer, legacy); err != nil {
+		t.Fatal(err)
+	}
+	outage.Store(true)
+	sub := paymentSubscriptions{feed: store, embedded: true}
+	if err := sub.refresh(ctx); err == nil || !strings.Contains(err.Error(), offline) {
+		t.Fatalf("missing offline chain in refresh error: %v", err)
+	}
+	if store.Watching(healthy) || !store.Watching(offline) {
+		t.Fatal("failed to isolate legacy watches")
+	}
+	release, err := sub.acquire(healthy, newAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.Watching(healthy) {
+		t.Fatal("payment was allocated without a watch")
+	}
+	release()
+	if _, err := sub.acquire(offline, newAddress); err == nil {
+		t.Fatal("unregistered allocation succeeded")
+	}
+	if err := sub.refresh(ctx); err == nil || store.Watching(healthy) {
+		t.Fatal("released allocation still active", err)
+	}
+	outage.Store(false)
+	if err := sub.refresh(ctx); err != nil || store.Watching(offline) {
+		t.Fatal("empty desired set skipped recovery", err)
+	}
+}

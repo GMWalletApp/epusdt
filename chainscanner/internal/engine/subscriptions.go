@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -64,20 +65,31 @@ func (s *Store) Draining(n string) bool {
 // Subscribe replaces one consumer's watch set. Serialize replacements for that
 // consumer while allowing scans and other consumers to proceed during RPC.
 func (s *Store) Subscribe(ctx context.Context, consumer string, watches []feed.Watch) (feed.SubscriptionReceipt, error) {
-	var result feed.SubscriptionReceipt
 	if strings.TrimSpace(consumer) == "" {
-		return result, errors.New("empty consumer")
+		return feed.SubscriptionReceipt{}, errors.New("empty consumer")
 	}
+	ordered, err := s.canonicalWatches(watches)
+	if err != nil {
+		return feed.SubscriptionReceipt{}, err
+	}
+	lock, _ := s.replacements.LoadOrStore(consumer, new(sync.Mutex))
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.replace(ctx, consumer, "", ordered)
+}
+
+func (s *Store) canonicalWatches(watches []feed.Watch) ([]feed.Watch, error) {
 	wanted := map[feed.Watch]bool{}
 	var ordered []feed.Watch
 	for _, w := range watches {
 		a, err := chains.Canonical(w.Network, w.Address)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 		if s.configured != nil {
 			if _, ok := s.configured[w.Network]; !ok {
-				return result, ErrNetworkNotConfigured
+				return nil, ErrNetworkNotConfigured
 			}
 		}
 		w.Address = a
@@ -86,11 +98,82 @@ func (s *Store) Subscribe(ctx context.Context, consumer string, watches []feed.W
 			wanted[w] = true
 		}
 	}
+	return ordered, nil
+}
+
+// Reconcile commits each network independently. A failed or slow boundary lookup
+// cannot prevent other networks from closing their old coverage intervals.
+func (s *Store) Reconcile(ctx context.Context, consumer string, watches []feed.Watch) (feed.Reconciliation, error) {
+	var result feed.Reconciliation
+	if strings.TrimSpace(consumer) == "" {
+		return result, errors.New("empty consumer")
+	}
+	ordered, err := s.canonicalWatches(watches)
+	if err != nil {
+		return result, err
+	}
 	lock, _ := s.replacements.LoadOrStore(consumer, new(sync.Mutex))
 	mu := lock.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
-	old, removed, tips, err := s.subscriptionChanges(ctx, consumer, ordered, wanted)
+	byNetwork := map[string][]feed.Watch{}
+	for _, w := range ordered {
+		byNetwork[w.Network] = append(byNetwork[w.Network], w)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT network FROM watches WHERE consumer=?", consumer)
+	if err != nil {
+		return result, err
+	}
+	for rows.Next() {
+		var network string
+		if err := rows.Scan(&network); err != nil {
+			rows.Close()
+			return result, err
+		}
+		if _, ok := byNetwork[network]; !ok && chains.Supported(network) {
+			byNetwork[network] = nil
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return result, err
+	}
+	networks := slices.Sorted(maps.Keys(byNetwork))
+	// The number of lanes is bounded by the supported network set.
+	receipts := make([]feed.SubscriptionReceipt, len(networks))
+	failures := make([]error, len(networks))
+	var workers sync.WaitGroup
+	for i, network := range networks {
+		workers.Go(func() { receipts[i], failures[i] = s.replace(ctx, consumer, network, byNetwork[network]) })
+	}
+	workers.Wait()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	result.Registrations = []feed.Registration{}
+	result.RetryNetworks = []string{}
+	for i, network := range networks {
+		if errors.Is(failures[i], feed.ErrCursorNotReady) {
+			result.RetryNetworks = append(result.RetryNetworks, network)
+			continue
+		}
+		if failures[i] != nil {
+			return result, failures[i]
+		}
+		result.Registrations = append(result.Registrations, receipts[i].Registrations...)
+	}
+	return result, nil
+}
+
+// An empty scope is the original atomic replacement with its replayable receipt.
+func (s *Store) replace(ctx context.Context, consumer, scope string, ordered []feed.Watch) (feed.SubscriptionReceipt, error) {
+	var result feed.SubscriptionReceipt
+	wanted := make(map[feed.Watch]bool, len(ordered))
+	for _, w := range ordered {
+		wanted[w] = true
+	}
+	old, removed, tips, err := s.subscriptionChanges(ctx, consumer, scope, ordered, wanted)
 	if err != nil {
 		return result, err
 	}
@@ -131,7 +214,13 @@ func (s *Store) Subscribe(ctx context.Context, consumer string, watches []feed.W
 		}
 		result.Registrations = append(result.Registrations, feed.Registration{Watch: w, FromHeight: start})
 	}
-	if err = saveReceipt(ctx, tx, consumer, len(touched) > 0, &result); err != nil {
+	if scope == "" {
+		err = saveReceipt(ctx, tx, consumer, len(touched) > 0, &result)
+	} else if len(touched) > 0 {
+		// A scoped change supersedes any prior whole-set receipt.
+		_, err = tx.ExecContext(ctx, "DELETE FROM subscription_receipts WHERE consumer=?", consumer)
+	}
+	if err != nil {
 		return result, err
 	}
 	for n := range touched {
@@ -141,8 +230,10 @@ func (s *Store) Subscribe(ctx context.Context, consumer string, watches []feed.W
 		}
 		touched[n] = state
 	}
-	if err = markCompleted(ctx, tx, consumer, result.Terminations); err != nil {
-		return result, err
+	if scope == "" {
+		if err = markCompleted(ctx, tx, consumer, result.Terminations); err != nil {
+			return result, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return result, err
@@ -154,9 +245,15 @@ func (s *Store) Subscribe(ctx context.Context, consumer string, watches []feed.W
 	return result, nil
 }
 
-func (s *Store) subscriptionChanges(ctx context.Context, consumer string, ordered []feed.Watch, wanted map[feed.Watch]bool) (map[feed.Watch]int64, []feed.Registration, map[string]boundary, error) {
+func (s *Store) subscriptionChanges(ctx context.Context, consumer, scope string, ordered []feed.Watch, wanted map[feed.Watch]bool) (map[feed.Watch]int64, []feed.Registration, map[string]boundary, error) {
 	old := map[feed.Watch]int64{}
-	rows, err := s.db.QueryContext(ctx, "SELECT network,address,from_height FROM watches WHERE consumer=? ORDER BY network,address", consumer)
+	query := "SELECT network,address,from_height FROM watches WHERE consumer=?"
+	args := []any{consumer}
+	if scope != "" {
+		query += " AND network=?"
+		args = append(args, scope)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY network,address", args...)
 	if err != nil {
 		return nil, nil, nil, err
 	}
