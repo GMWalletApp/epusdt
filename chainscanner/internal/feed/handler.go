@@ -24,7 +24,17 @@ type Feed interface {
 	Ack(context.Context, string, int64) error
 }
 
-func Handler(s Feed, consumers map[string]string, transactions http.Handler, configured func(string) bool) (http.Handler, error) {
+// Reconciler applies a complete desired set independently on each network.
+type Reconciler interface {
+	Reconcile(context.Context, string, []Watch) (Reconciliation, error)
+}
+
+type consumerStore interface {
+	Feed
+	Reconciler
+}
+
+func Handler(s consumerStore, consumers map[string]string, transactions http.Handler, configured func(string) bool) (http.Handler, error) {
 	tokens := map[[32]byte]string{}
 	for name, token := range consumers {
 		key := sha256.Sum256([]byte(token))
@@ -57,7 +67,7 @@ func Handler(s Feed, consumers map[string]string, transactions http.Handler, con
 		case r.Method == "GET" && r.URL.Path == "/v1/events/stream":
 			streams.websocket(w, r, consumer)
 			return
-		case r.Method == "PUT" && r.URL.Path == "/v1/subscriptions":
+		case r.Method == "PUT" && (r.URL.Path == "/v1/subscriptions" || r.URL.Path == "/v1/subscriptions/reconcile"):
 			var watches []Watch
 			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
 			if err := dec.Decode(&watches); err != nil || watches == nil || dec.Decode(new(json.RawMessage)) != io.EOF {
@@ -73,6 +83,16 @@ func Handler(s Feed, consumers map[string]string, transactions http.Handler, con
 					http.Error(w, err.Error(), 400)
 					return
 				}
+			}
+			if r.URL.Path == "/v1/subscriptions/reconcile" {
+				result, err := s.Reconcile(ctx, consumer, watches)
+				if err != nil {
+					http.Error(w, "subscription reconciliation unavailable", 503)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(result)
+				return
 			}
 			receipt, err := s.Subscribe(ctx, consumer, watches)
 			if errors.Is(err, ErrCursorNotReady) {

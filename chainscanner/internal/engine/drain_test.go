@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GMWalletApp/ChainScanner/internal/chains"
@@ -193,5 +195,119 @@ func TestOverlappingConsumersAndReopeningDuringDrain(t *testing.T) {
 	r, err = s.Subscribe(ctx, "leave", nil)
 	if err != nil || len(r.Terminations) != 1 || !r.Terminations[0].Completed || !s.Watching("base") {
 		t.Fatal(r, err)
+	}
+}
+
+func TestReconcileLegacyWatchesAcrossRestartAndUnavailableHead(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "scanner.db")
+	config := map[string]chains.Network{"base": {Name: "base"}, "polygon": {Name: "polygon"}}
+	open := func(head func(context.Context, string) (int64, error)) *Store {
+		t.Helper()
+		store, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ConfigureNetworks(store, config, head)
+		return store
+	}
+	s := open(func(context.Context, string) (int64, error) { return 100, nil })
+	legacy := []feed.Watch{{Network: "base", Address: wallet}, {Network: "polygon", Address: wallet}}
+	if _, err := s.Subscribe(ctx, "pay", legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var recovered atomic.Bool
+	head := func(_ context.Context, network string) (int64, error) {
+		if network == "polygon" && !recovered.Load() {
+			return 0, errors.New("node offline")
+		}
+		return 101, nil
+	}
+	s = open(head)
+	defer func() { s.Close() }()
+	const token = "012345678901234567890123"
+	connect := func() (*httptest.Server, feed.Client) {
+		t.Helper()
+		h, err := ConsumerHandler(s, map[string]string{"pay": token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(h)
+		return server, feed.Client{URL: server.URL, Token: token}
+	}
+	server, client := connect()
+	defer func() { server.Close() }()
+	reconcile := func(wantRetry []string) {
+		t.Helper()
+		result, err := client.Reconcile(ctx, "pay", nil)
+		if err != nil || len(result.Registrations) != 0 || !slices.Equal(result.RetryNetworks, wantRetry) {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+	}
+	reconcile([]string{"polygon"})
+	if !s.Draining("base") || s.Draining("polygon") || !s.Watching("polygon") {
+		t.Fatal("expected only the healthy chain to drain")
+	}
+	server.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(head)
+	server, client = connect()
+	reconcile([]string{"polygon"})
+	drain := func(network string) {
+		t.Helper()
+		src := &gapSource{chain: chain{height: 110}, missing: -1}
+		if _, err := s.Step(ctx, config[network], src); err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if !slices.Equal(src.calls, []int64{101}) || s.Watching(network) {
+			t.Fatalf("%s: reads=%v active=%v", network, src.calls, s.Watching(network))
+		}
+		delivery, err := s.PendingNetwork(ctx, "pay", network, 0)
+		if err != nil || delivery == nil || delivery.Activity.Height != 101 {
+			t.Fatalf("final payment delivery=%v err=%v", delivery, err)
+		}
+	}
+	drain("base")
+	reconcile([]string{"polygon"})
+	if s.Watching("base") {
+		t.Fatal("retry reopened the healthy chain")
+	}
+	recovered.Store(true)
+	reconcile(nil)
+	drain("polygon")
+	reconcile(nil)
+}
+
+func TestReconcileWithOlderStandaloneScanner(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+	ConfigureNetworks(s, map[string]chains.Network{"base": {Name: "base"}}, func(context.Context, string) (int64, error) { return 100, nil })
+	const token = "012345678901234567890123"
+	h, err := ConsumerHandler(s, map[string]string{"pay": token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/subscriptions/reconcile" {
+			http.NotFound(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	client := feed.Client{URL: server.URL, Token: token}
+	watch := feed.Watch{Network: "base", Address: wallet}
+	result, err := client.Reconcile(ctx, "pay", []feed.Watch{watch})
+	if err != nil || len(result.Registrations) != 1 || result.Registrations[0].Watch != watch {
+		t.Fatalf("result=%+v err=%v", result, err)
 	}
 }

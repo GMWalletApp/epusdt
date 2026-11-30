@@ -3,7 +3,9 @@ package task
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,20 +22,21 @@ const paymentConsumer = "epusdt"
 var scannerNetworks = []string{mdb.NetworkEthereum, mdb.NetworkBsc, mdb.NetworkPolygon, mdb.NetworkPlasma, mdb.NetworkTron, mdb.NetworkTon, mdb.NetworkAptos, mdb.NetworkSolana, mdb.NetworkSui, mdb.NetworkArbitrum, mdb.NetworkHyperEVM, mdb.NetworkMonad, mdb.NetworkArc, mdb.NetworkAvalanche, mdb.NetworkOptimism, mdb.NetworkBase}
 
 type paymentSubscriptions struct {
-	mu         sync.Mutex
-	feed       scanner.Feed
-	registered map[scanner.Watch]bool
-	allocating map[scanner.Watch]int
-	embedded   bool
+	mu           sync.Mutex
+	feed         scanner.Reconciler
+	retryPending bool
+	registered   map[scanner.Watch]bool
+	allocating   map[scanner.Watch]int
+	embedded     bool
 }
 
 func (p *paymentSubscriptions) refresh(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.syncLocked(ctx)
+	return p.syncLocked(ctx, nil)
 }
 
-func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
+func (p *paymentSubscriptions) syncLocked(ctx context.Context, required *scanner.Watch) error {
 	addresses, err := data.PaymentWatchAddresses()
 	if err != nil {
 		return err
@@ -69,17 +72,21 @@ func (p *paymentSubscriptions) syncLocked(ctx context.Context) error {
 	}
 	// This process exclusively owns the embedded consumer. Reconcile once on
 	// startup to retire persisted watches from earlier versions.
-	if p.embedded && p.registered != nil && maps.Equal(p.registered, seen) {
+	if p.embedded && !p.retryPending && p.registered != nil && maps.Equal(p.registered, seen) {
 		return nil
 	}
-	receipt, err := p.feed.Subscribe(ctx, paymentConsumer, watches)
+	receipt, err := p.feed.Reconcile(ctx, paymentConsumer, watches)
 	if err != nil {
 		p.registered = nil
 		return err
 	}
+	p.retryPending = len(receipt.RetryNetworks) > 0
 	p.registered = make(map[scanner.Watch]bool, len(receipt.Registrations))
 	for _, r := range receipt.Registrations {
 		p.registered[r.Watch] = true
+	}
+	if p.retryPending && (required == nil || !p.registered[*required]) {
+		return fmt.Errorf("subscription boundaries unavailable for %s", strings.Join(receipt.RetryNetworks, ", "))
 	}
 	return nil
 }
@@ -106,7 +113,7 @@ func (p *paymentSubscriptions) acquire(network, address string) (func(), error) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := p.syncLocked(ctx); err != nil {
+	if err := p.syncLocked(ctx, &w); err != nil {
 		drop()
 		return nil, err
 	}
