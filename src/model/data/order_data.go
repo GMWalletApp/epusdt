@@ -114,6 +114,19 @@ func GetOrderInfoByOrderId(orderId string) (*mdb.Orders, error) {
 	return order, err
 }
 
+// ListOrderCurrencies returns the distinct currencies used by non-deleted
+// orders. Rate administration uses this set to avoid refreshing unrelated
+// historical cache keys.
+func ListOrderCurrencies() ([]string, error) {
+	var currencies []string
+	err := dao.Mdb.Model(&mdb.Orders{}).
+		Where("deleted_at IS NULL AND trim(currency) <> ''").
+		Distinct("lower(trim(currency))").
+		Order("lower(trim(currency)) ASC").
+		Pluck("lower(trim(currency))", &currencies).Error
+	return currencies, err
+}
+
 // GetOrderInfoByTradeId fetches an order by epusdt trade id.
 func GetOrderInfoByTradeId(tradeId string) (*mdb.Orders, error) {
 	order := new(mdb.Orders)
