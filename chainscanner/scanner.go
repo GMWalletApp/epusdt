@@ -30,6 +30,8 @@ type (
 	Registration        = feed.Registration
 	Termination         = feed.Termination
 	SubscriptionReceipt = feed.SubscriptionReceipt
+	Reconciliation      = feed.Reconciliation
+	Reconciler          = feed.Reconciler
 	Delivery            = feed.Delivery
 	Feed                = feed.Feed
 	Client              = feed.Client

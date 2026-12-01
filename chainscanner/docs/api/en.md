@@ -27,6 +27,7 @@ admin() { curl -sS -i -H "Authorization: Bearer $ADMIN" -H 'Content-Type: applic
 | Role | HTTP | Success |
 | --- | --- | --- |
 | Consumer | [`PUT /v1/subscriptions`](#replace-watches) | `200 / 202` |
+| Consumer | [`PUT /v1/subscriptions/reconcile`](#reconcile) | `200` |
 | Consumer | [`GET /v1/events/next`](#next) | `200 / 204` |
 | Consumer | [`GET /v1/events/stream`](#streaming) · WebSocket | `101` |
 | Consumer | [`POST /v1/events/{id}/ack`](#ack) | `204` |
@@ -95,6 +96,16 @@ A **202** receipt means at least one removed address still has outstanding block
 
 ```json
 {"registrations":[],"terminations":[{"network":"base","address":"0x1111111111111111111111111111111111111111","from_height":101,"to_height":110,"completed":false}]}
+```
+
+<a id="reconcile"></a>
+
+### `PUT /v1/subscriptions/reconcile`
+
+Send the same complete desired watch list to reconcile networks independently. A successful response lists confirmed `registrations` on successful networks and `retry_networks` whose previous watches remain active because their boundary was unavailable. Retry the complete desired list until `retry_networks` is empty. Removals still drain through their inclusive boundary, including across restarts. A timeout can occur after some networks have committed. Use one replacement mode per consumer when relying on replay of whole-set termination receipts.
+
+```json
+{"registrations":[],"retry_networks":["polygon"]}
 ```
 
 <a id="deliveries"></a>

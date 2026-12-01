@@ -34,3 +34,10 @@ type SubscriptionReceipt struct {
 	Registrations []Registration `json:"registrations"`
 	Terminations  []Termination  `json:"terminations"`
 }
+
+// Reconciliation contains verified registrations on successful networks.
+// RetryNetworks retain their previous state and need another reconciliation.
+type Reconciliation struct {
+	Registrations []Registration `json:"registrations"`
+	RetryNetworks []string       `json:"retry_networks"`
+}
