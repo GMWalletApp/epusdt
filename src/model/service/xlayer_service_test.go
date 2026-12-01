@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -192,7 +193,7 @@ func TestCreateAndQueryXLayerOrderWithMockHTTP(t *testing.T) {
 
 	seedXLayerSettings(t, "https://web3.okx.com")
 
-	created, err := createXLayerOrder("test-order-1", "0x68047f077ca2c71d6a6c03afaf87e438e07bdf84", "10.00", "CNY", "USDC", "1470588", "https://example.com/pay/checkout-counter/test-order-1", "Test Cashier", "test", 600)
+	created, err := createXLayerOrder("test-order-1", "0x68047f077ca2c71d6a6c03afaf87e438e07bdf84", "10.00", "CNY", "USDC", "1470588", "Test Cashier", "test", 600)
 	if err != nil {
 		t.Fatalf("createXLayerOrder: %v", err)
 	}
@@ -391,7 +392,15 @@ func TestSwitchToXLayerFromCashierWithoutScanner(t *testing.T) {
 	defer testutil.SetupTestDatabases(t)()
 	seedXLayerSettings(t, "")
 	seedXLayerRate(t)
-	parent := &mdb.Orders{TradeId: "cashier-xlayer", OrderId: "merchant-xlayer", Currency: "CNY", Amount: 10, Status: mdb.StatusWaitSelect}
+	parent := &mdb.Orders{
+		TradeId:     "cashier-xlayer",
+		OrderId:     "merchant-xlayer",
+		Currency:    "CNY",
+		Amount:      10,
+		Status:      mdb.StatusWaitSelect,
+		PaymentType: mdb.PaymentTypeEpay,
+		RedirectUrl: "https://merchant.example/return",
+	}
 	if err := dao.Mdb.Create(parent).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -419,13 +428,17 @@ func TestSwitchToXLayerFromCashierWithoutScanner(t *testing.T) {
 	t.Cleanup(func() { EnsurePaymentWatch = oldWatch; http_client.ClientFactory = oldFactory })
 	const checkoutURL = "https://web3.okx.com/pay/checkout/test"
 	requests := 0
+	var sent xlayerCreateRequest
 	http_client.ClientFactory = func() *resty.Client {
 		return resty.NewWithClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			requests++
 			if r.URL.Host != "web3.okx.com" || r.URL.Path != xlayerAPIPathCreate {
 				t.Fatalf("unexpected provider request %s", r.URL)
 			}
-			return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"paymentIntentId":"test-intent","checkoutUrl":"` + checkoutURL + `"}}`))}, nil
+			if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+				t.Fatal(err)
+			}
+			return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"paymentIntentId":"pi-` + sent.MerchantPaymentID + `","checkoutUrl":"` + checkoutURL + `"}}`))}, nil
 		})})
 	}
 	for i := 0; i < 2; i++ {
@@ -440,5 +453,18 @@ func TestSwitchToXLayerFromCashierWithoutScanner(t *testing.T) {
 	reloaded, err := GetCheckoutCounterByTradeId(parent.TradeId)
 	if err != nil || reloaded.PaymentUrl != checkoutURL || requests != 1 {
 		t.Fatalf("reload=%+v, create requests=%d, err=%v", reloaded, requests, err)
+	}
+	if sent.ReturnURL != "https://example.com/cashier/"+parent.TradeId {
+		t.Fatalf("OKX return URL for original payment = %q", sent.ReturnURL)
+	}
+	// Changing token creates a separate payment attempt for the same merchant order.
+	set(mdb.SettingKeyXLayerAllowTokens, "USDT0,USDC", mdb.SettingTypeString)
+	req.Token = "USDC"
+	child, err := SwitchNetwork(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.TradeId == parent.TradeId || sent.MerchantPaymentID != child.TradeId || sent.ReturnURL != "https://example.com/cashier/"+child.TradeId {
+		t.Fatalf("OKX did not receive the child cashier URL: trade=%s request=%+v", child.TradeId, sent)
 	}
 }

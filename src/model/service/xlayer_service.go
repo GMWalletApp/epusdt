@@ -214,7 +214,7 @@ func xlayerPost(requestPath string, body []byte, result interface{}) (string, er
 // createXLayerOrder creates a hosted checkout order and returns the
 // paymentIntentId + checkoutUrl the buyer must be redirected to.
 // merchantPaymentID must be unique per API key; reusing one returns 61009.
-func createXLayerOrder(merchantPaymentID, to, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, returnURL, merchantDisplayName, productDesc string, expireSeconds int) (*xlayerCreateOrderResult, error) {
+func createXLayerOrder(merchantPaymentID, to, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, merchantDisplayName, productDesc string, expireSeconds int) (*xlayerCreateOrderResult, error) {
 	contract, ok := xlayerTokenContract(token)
 	if !ok {
 		return nil, fmt.Errorf("xlayer unsupported token: %s", token)
@@ -231,7 +231,8 @@ func createXLayerOrder(merchantPaymentID, to, fiatAmount, fiatCurrency, token, t
 				TokenAmount:  tokenAmountBaseUnits,
 			},
 		}},
-		ReturnURL:           returnURL,
+		// Resume this payment attempt so the cashier can wait for settlement before returning to the merchant.
+		ReturnURL:           buildAbsoluteAppURL("/cashier/" + merchantPaymentID),
 		MerchantDisplayName: merchantDisplayName,
 		ProductDesc:         productDesc,
 		ExpireSeconds:       expireSeconds,

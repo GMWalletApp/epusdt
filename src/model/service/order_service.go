@@ -1129,15 +1129,6 @@ func completeWaitSelectXLayerOrder(parent *mdb.Orders, token string) (*response.
 	if err != nil {
 		return nil, err
 	}
-	// return_url sent to OKX is derived at create time, never admin-entered
-	// (2026-11-20 review): prefer the merchant's own redirect_url, else fall
-	// back to this order's cashier page. The legacy xlayer.return_url
-	// settings key no longer participates — the settings page no longer
-	// shows or writes it.
-	returnURL := strings.TrimSpace(parent.RedirectUrl)
-	if returnURL == "" {
-		returnURL = fmt.Sprintf("%s/cashier/%s", config.GetAppUri(), parent.TradeId)
-	}
 	toAddress := data.GetXLayerToAddress()
 	fiatAmount := fmt.Sprintf("%.2f", parent.Amount)
 	fiatCurrency := strings.ToUpper(strings.TrimSpace(parent.Currency))
@@ -1166,7 +1157,7 @@ func completeWaitSelectXLayerOrder(parent *mdb.Orders, token string) (*response.
 		return nil, err
 	}
 
-	xlayerOrder, err := createXLayerOrder(parent.TradeId, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, returnURL, data.GetBrandCashierName(), parent.Name, xlayerExpireSeconds())
+	xlayerOrder, err := createXLayerOrder(parent.TradeId, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, data.GetBrandCashierName(), parent.Name, xlayerExpireSeconds())
 	if err != nil {
 		_ = data.MarkProviderOrderFailed(parent.TradeId, mdb.PaymentProviderXLayer)
 		return nil, constant.PaymentProviderCreateErr
@@ -1270,15 +1261,6 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 	}
 
 	subTradeID := GenerateCode()
-	// return_url sent to OKX is derived at create time, never admin-entered
-	// (2026-11-20 review): prefer the merchant's own redirect_url, else fall
-	// back to this order's cashier page. The legacy xlayer.return_url
-	// settings key no longer participates — the settings page no longer
-	// shows or writes it.
-	returnURL := strings.TrimSpace(parent.RedirectUrl)
-	if returnURL == "" {
-		returnURL = fmt.Sprintf("%s/cashier/%s", config.GetAppUri(), parent.TradeId)
-	}
 	toAddress := data.GetXLayerToAddress()
 	fiatAmount := fmt.Sprintf("%.2f", parent.Amount)
 	fiatCurrency := strings.ToUpper(strings.TrimSpace(parent.Currency))
@@ -1332,7 +1314,7 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 		return nil, err
 	}
 
-	xlayerOrder, err := createXLayerOrder(subTradeID, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, returnURL, data.GetBrandCashierName(), parent.Name, xlayerExpireSeconds())
+	xlayerOrder, err := createXLayerOrder(subTradeID, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, data.GetBrandCashierName(), parent.Name, xlayerExpireSeconds())
 	if err != nil {
 		_ = data.MarkProviderOrderFailed(subTradeID, mdb.PaymentProviderXLayer)
 		_ = data.ExpireOrderByTradeID(subTradeID)
