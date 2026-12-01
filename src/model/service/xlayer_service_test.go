@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -70,6 +71,40 @@ func TestXLayerTokenContracts(t *testing.T) {
 	}
 	if _, ok := xlayerTokenContract("USDT"); ok {
 		t.Fatalf("plain USDT must not map to an X Layer contract")
+	}
+}
+
+func TestXLayerSettleMatchesAllAllowedContracts(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+	const receiveAddress = "0x68047f077ca2c71d6a6c03afaf87e438e07bdf84"
+	cases := []struct {
+		name, token, providerSymbol, contract string
+	}{
+		{"USDC", "USDC", "USDC", "0xb6ceceab302e2e4948951ee7843fc24e92933061"},
+		// OKX reports this X Layer asset as USDT even though the configured
+		// token and on-chain contract are USDT0.
+		{"USDT0 provider alias", "USDT0", "USDT", "0x779ded0c9e1022225f8e0630b35a9b54be713736"},
+		{"USDG", "USDG", "USDG", "0x4ae46a509f6b1d9056937ba4500cb143933d2dc8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			order := &mdb.Orders{TradeId: "settle-" + tc.token, Token: tc.token}
+			result := &xlayerQueryData{
+				To: receiveAddress,
+				PaymentToken: &xlayerQueryPaymentToken{
+					ChainID: "196", TokenSymbol: tc.providerSymbol,
+					TokenAddress: tc.contract, TokenDecimal: 6,
+				},
+			}
+			if !xlayerSettleMatches(order, result, receiveAddress) {
+				t.Fatalf("settled %s contract was rejected", tc.token)
+			}
+			result.PaymentToken.TokenAddress = "0x0000000000000000000000000000000000000001"
+			if xlayerSettleMatches(order, result, receiveAddress) {
+				t.Fatalf("wrong contract was accepted for %s", tc.token)
+			}
+		})
 	}
 }
 
@@ -169,6 +204,12 @@ func TestCreateAndQueryXLayerOrderWithMockHTTP(t *testing.T) {
 		var payload string
 		switch r.URL.Path {
 		case "/api/v6/pay/onchainos-payment/create":
+			var createRequest xlayerCreateRequest
+			if err := json.Unmarshal(body, &createRequest); err != nil {
+				t.Errorf("decode create request: %v", err)
+			} else if want := buildAbsoluteAppURL("/cashier/test-order-1"); createRequest.ReturnURL != want {
+				t.Errorf("returnUrl = %q, want cashier return %q", createRequest.ReturnURL, want)
+			}
 			payload = `{"code":0,"msg":"","data":{"merchantPaymentId":"test-order-1","paymentIntentId":"pi_test_1","status":"pending","to":"0x68047f077ca2c71d6a6c03afaf87e438e07bdf84","checkoutUrl":"https://web3.okx.com/pay/checkout/pi_test_1","expiresAt":"2026-11-18T03:30:00.000Z"}}`
 		case "/api/v6/pay/onchainos-payment/query":
 			payload = `{"code":0,"msg":"","data":{"merchantPaymentId":"test-order-1","paymentIntentId":"pi_test_1","status":"settled","to":"0x68047f077ca2c71d6a6c03afaf87e438e07bdf84","txHash":"0xabc123","fiatAmount":"10.00","fiatCurrency":"CNY","paymentToken":{"chainId":"196","tokenSymbol":"USDC","tokenAddress":"0xb6ceceab302e2e4948951ee7843fc24e92933061","tokenDecimal":6,"tokenAmount":"1470588"},"expiresAt":"2026-11-18T03:30:00.000Z"}}`
@@ -213,13 +254,13 @@ func TestCreateAndQueryXLayerOrderWithMockHTTP(t *testing.T) {
 	}
 }
 
-func TestPollXLayerProviderOrdersSettlesOrder(t *testing.T) {
+func TestPollXLayerProviderOrdersSettlesUSDT0WhenOKXReturnsUSDT(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	seedXLayerRate(t)
 
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		payload := `{"code":0,"msg":"","data":{"merchantPaymentId":"test-order-1","paymentIntentId":"pi_test_1","status":"settled","to":"0x68047f077ca2c71d6a6c03afaf87e438e07bdf84","txHash":"0xabc123","fiatAmount":"10.00","fiatCurrency":"CNY","paymentToken":{"chainId":"196","tokenSymbol":"USDC","tokenAddress":"0xb6ceceab302e2e4948951ee7843fc24e92933061","tokenDecimal":6,"tokenAmount":"1470588"},"expiresAt":"2026-11-18T03:30:00.000Z"}}`
+		payload := `{"code":0,"msg":"","data":{"merchantPaymentId":"test-order-1","paymentIntentId":"pi_test_1","status":"settled","to":"0x68047f077ca2c71d6a6c03afaf87e438e07bdf84","txHash":"0xabc123","fiatAmount":"1.00","fiatCurrency":"CNY","paymentToken":{"chainId":"196","tokenSymbol":"USDT","tokenAddress":"0x779ded0c9e1022225f8e0630b35a9b54be713736","tokenDecimal":6,"tokenAmount":"150271"},"expiresAt":"2026-11-18T03:30:00.000Z"}}`
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Body:       io.NopCloser(strings.NewReader(payload)),
@@ -243,9 +284,9 @@ func TestPollXLayerProviderOrdersSettlesOrder(t *testing.T) {
 		OrderId:        "test-order-1",
 		Amount:         10,
 		Currency:       "CNY",
-		ActualAmount:   1.47,
+		ActualAmount:   0.15,
 		ReceiveAddress: "",
-		Token:          "USDC",
+		Token:          "USDT0",
 		Network:        mdb.PaymentProviderXLayer,
 		Status:         mdb.StatusWaitPay,
 		PayProvider:    mdb.PaymentProviderXLayer,
@@ -259,8 +300,8 @@ func TestPollXLayerProviderOrdersSettlesOrder(t *testing.T) {
 		ProviderOrderID: "pi_test_1",
 		ReceiveAddress:  data.GetXLayerToAddress(),
 		PayURL:          "https://web3.okx.com/pay/checkout/pi_test_1",
-		Amount:          1.470588,
-		Coin:            "USDC",
+		Amount:          0.15027174,
+		Coin:            "USDT0",
 		Status:          mdb.ProviderOrderStatusPending,
 	}
 	if err := dao.Mdb.Create(providerRow).Error; err != nil {
@@ -288,16 +329,38 @@ func TestPollXLayerProviderOrdersSettlesOrder(t *testing.T) {
 	}
 }
 
-func TestPollXLayerProviderOrdersReconcilesExpiredLocalOrder(t *testing.T) {
+func TestPollXLayerProviderOrdersReconcilesOnTimeSettlementAfterLocalExpiry(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	seedXLayerSettings(t, "https://web3.okx.com")
 	seedXLayerRate(t)
 
+	createdAt := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
+	settlementTimestamp := createdAt.Add(time.Duration(config.GetOrderExpirationTime())*time.Minute).Unix() - 1
 	requests := 0
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		requests++
-		payload := `{"code":0,"msg":"","data":{"merchantPaymentId":"expired-local-xlayer","paymentIntentId":"pi_expired_local","status":"settled","to":"0x68047f077ca2c71d6a6c03afaf87e438e07bdf84","txHash":"0xsettled-after-expiry","fiatAmount":"10.00","fiatCurrency":"CNY","paymentToken":{"chainId":"196","tokenSymbol":"USDC","tokenAddress":"0xb6ceceab302e2e4948951ee7843fc24e92933061","tokenDecimal":6,"tokenAmount":"1470588"}}}`
+		var payload string
+		if r.URL.Host == "web3.okx.com" {
+			payload = `{"code":0,"msg":"","data":{"merchantPaymentId":"expired-local-xlayer","paymentIntentId":"pi_expired_local","status":"settled","to":"0x68047f077ca2c71d6a6c03afaf87e438e07bdf84","txHash":"0xsettled-before-expiry","fiatAmount":"10.00","fiatCurrency":"CNY","paymentToken":{"chainId":"196","tokenSymbol":"USDC","tokenAddress":"0xb6ceceab302e2e4948951ee7843fc24e92933061","tokenDecimal":6,"tokenAmount":"1470588"}}}`
+		} else {
+			var rpcRequest struct {
+				Method string `json:"method"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			if err := json.Unmarshal(body, &rpcRequest); err != nil {
+				t.Fatalf("decode RPC request: %v", err)
+			}
+			switch rpcRequest.Method {
+			case "eth_getTransactionReceipt":
+				toTopic := "0x000000000000000000000000" + "68047f077ca2c71d6a6c03afaf87e438e07bdf84"
+				payload = fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"status":"0x1","blockNumber":"0x10","logs":[{"address":"0xb6ceceab302e2e4948951ee7843fc24e92933061","topics":[%q,"0x0000000000000000000000000000000000000000000000000000000000000001",%q],"data":"0x%x"}]}}`, xlayerTransferTopic, toTopic, 1470588)
+			case "eth_getBlockByNumber":
+				payload = fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"timestamp":"0x%x"}}`, settlementTimestamp)
+			default:
+				t.Fatalf("unexpected X Layer RPC method %q", rpcRequest.Method)
+			}
+		}
 		return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
 	})
 	previous := http_client.ClientFactory
@@ -320,6 +383,9 @@ func TestPollXLayerProviderOrdersReconcilesExpiredLocalOrder(t *testing.T) {
 	if err := dao.Mdb.Create(order).Error; err != nil {
 		t.Fatalf("seed order: %v", err)
 	}
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", order.TradeId).Update("created_at", createdAt).Error; err != nil {
+		t.Fatalf("age order to expired state: %v", err)
+	}
 	if err := dao.Mdb.Create(&mdb.ProviderOrder{
 		TradeId:         order.TradeId,
 		Provider:        mdb.PaymentProviderXLayer,
@@ -333,8 +399,8 @@ func TestPollXLayerProviderOrdersReconcilesExpiredLocalOrder(t *testing.T) {
 	}
 
 	PollXLayerProviderOrders()
-	if requests != 1 {
-		t.Fatalf("provider query count = %d, want 1", requests)
+	if requests != 3 {
+		t.Fatalf("provider and receipt query count = %d, want 3", requests)
 	}
 	row, err := data.GetProviderOrderByTradeIDAndProvider(order.TradeId, mdb.PaymentProviderXLayer)
 	if err != nil {
@@ -347,8 +413,67 @@ func TestPollXLayerProviderOrdersReconcilesExpiredLocalOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Status != mdb.StatusExpired {
-		t.Fatalf("local status = %d, want expired", reloaded.Status)
+	if reloaded.Status != mdb.StatusPaySuccess {
+		t.Fatalf("local status = %d, want paid after verifying pre-expiry transfer", reloaded.Status)
+	}
+}
+
+func TestXLayerSettlementAfterExpiryDoesNotQualifyForRecovery(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+	seedXLayerSettings(t, "https://web3.okx.com")
+
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var rpcRequest struct {
+			Method string `json:"method"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &rpcRequest); err != nil {
+			t.Fatalf("decode RPC request: %v", err)
+		}
+		var payload string
+		switch rpcRequest.Method {
+		case "eth_getTransactionReceipt":
+			toTopic := "0x000000000000000000000000" + "68047f077ca2c71d6a6c03afaf87e438e07bdf84"
+			payload = fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"status":"0x1","blockNumber":"0x10","logs":[{"address":"0xb6ceceab302e2e4948951ee7843fc24e92933061","topics":[%q,"0x0000000000000000000000000000000000000000000000000000000000000001",%q],"data":"0x%x"}]}}`, xlayerTransferTopic, toTopic, 1470588)
+		case "eth_getBlockByNumber":
+			payload = fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"timestamp":"0x%x"}}`, time.Now().UTC().Unix())
+		default:
+			t.Fatalf("unexpected X Layer RPC method %q", rpcRequest.Method)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
+	})
+	previous := http_client.ClientFactory
+	http_client.ClientFactory = func() *resty.Client {
+		return resty.NewWithClient(&http.Client{Transport: transport})
+	}
+	t.Cleanup(func() { http_client.ClientFactory = previous })
+
+	order := &mdb.Orders{TradeId: "late-xlayer", Token: "USDC"}
+	if err := dao.Mdb.Create(order).Error; err != nil {
+		t.Fatalf("seed order: %v", err)
+	}
+	createdAt := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", order.TradeId).Update("created_at", createdAt).Error; err != nil {
+		t.Fatalf("age order: %v", err)
+	}
+	order, err := data.GetOrderInfoByTradeId(order.TradeId)
+	if err != nil {
+		t.Fatalf("reload order: %v", err)
+	}
+	result := &xlayerQueryData{
+		TxHash: "0xabc123",
+		PaymentToken: &xlayerQueryPaymentToken{
+			ChainID: "196", TokenSymbol: "USDC", TokenAddress: "0xb6ceceab302e2e4948951ee7843fc24e92933061",
+			TokenDecimal: 6, TokenAmount: "1470588",
+		},
+	}
+	beforeExpiry, err := xlayerSettlementBeforeExpiry(order, result, data.GetXLayerToAddress())
+	if err != nil {
+		t.Fatalf("verify late settlement: %v", err)
+	}
+	if beforeExpiry {
+		t.Fatal("settlement after expiry was allowed to recover the order")
 	}
 }
 
