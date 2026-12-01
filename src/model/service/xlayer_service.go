@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,9 +53,12 @@ const (
 	xlayerAPIBaseURL    = "https://web3.okx.com"
 	xlayerAPIPathCreate = "/api/v6/pay/onchainos-payment/create"
 	xlayerAPIPathQuery  = "/api/v6/pay/onchainos-payment/query"
+	xlayerRPCURL        = "https://rpc.xlayer.tech"
 	xlayerChainID       = "196"
 	xlayerTokenDecimals = 6
 )
+
+const xlayerTransferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
 // xlayerTokenContracts maps normalized token symbols to their X Layer
 // contract addresses. The doc writes the second token as USD₮0; it is
@@ -214,7 +219,7 @@ func xlayerPost(requestPath string, body []byte, result interface{}) (string, er
 // createXLayerOrder creates a hosted checkout order and returns the
 // paymentIntentId + checkoutUrl the buyer must be redirected to.
 // merchantPaymentID must be unique per API key; reusing one returns 61009.
-func createXLayerOrder(merchantPaymentID, to, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, returnURL, merchantDisplayName, productDesc string, expireSeconds int) (*xlayerCreateOrderResult, error) {
+func createXLayerOrder(merchantPaymentID, to, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, merchantDisplayName, productDesc string, expireSeconds int) (*xlayerCreateOrderResult, error) {
 	contract, ok := xlayerTokenContract(token)
 	if !ok {
 		return nil, fmt.Errorf("xlayer unsupported token: %s", token)
@@ -231,7 +236,8 @@ func createXLayerOrder(merchantPaymentID, to, fiatAmount, fiatCurrency, token, t
 				TokenAmount:  tokenAmountBaseUnits,
 			},
 		}},
-		ReturnURL:           returnURL,
+		// Resume this payment attempt so the cashier can wait for settlement before returning to the merchant.
+		ReturnURL:           buildAbsoluteAppURL("/cashier/" + merchantPaymentID),
 		MerchantDisplayName: merchantDisplayName,
 		ProductDesc:         productDesc,
 		ExpireSeconds:       expireSeconds,
@@ -355,12 +361,25 @@ func PollXLayerProviderOrders() {
 			if blockTxID == "" {
 				blockTxID = row.ProviderOrderID
 			}
-			// The provider state must be reconciled even when the local order
-			// already expired before polling observed the settlement. In that
-			// case the local order remains expired, while the provider row is
-			// still moved to its terminal paid state for reconciliation.
-			if order.Status == mdb.StatusWaitPay {
-				err = OrderProcessing(&request.OrderProcessingRequest{
+			// Recover an order that expired only because polling observed a
+			// settled payment late when its verified transfer was mined on time.
+			// Settlements mined after expiry remain provider-paid for manual
+			// reconciliation while the local order stays expired.
+			allowedStatuses := manualPaymentWaitPayStatuses
+			if order.Status == mdb.StatusExpired {
+				beforeExpiry, verifyErr := xlayerSettlementBeforeExpiry(order, result, toAddress)
+				if verifyErr != nil {
+					log.Sugar.Warnf("[xlayer] cannot verify expired-order settlement trade_id=%s tx_hash=%s err=%v", row.TradeId, result.TxHash, verifyErr)
+					continue
+				}
+				if beforeExpiry {
+					allowedStatuses = []int{mdb.StatusWaitPay, mdb.StatusExpired}
+				} else {
+					log.Sugar.Warnf("[xlayer] settlement was mined after order expiry trade_id=%s tx_hash=%s", row.TradeId, result.TxHash)
+				}
+			}
+			if order.Status == mdb.StatusWaitPay || (order.Status == mdb.StatusExpired && len(allowedStatuses) > 1) {
+				err = orderProcessingWithAllowedStatuses(&request.OrderProcessingRequest{
 					ReceiveAddress:     toAddress,
 					Currency:           order.Currency,
 					Token:              order.Token,
@@ -368,7 +387,7 @@ func PollXLayerProviderOrders() {
 					Amount:             order.ActualAmount,
 					TradeId:            order.TradeId,
 					BlockTransactionId: blockTxID,
-				})
+				}, allowedStatuses)
 				if err != nil && err != constant.OrderBlockAlreadyProcess && err != constant.OrderStatusConflict {
 					log.Sugar.Warnf("[xlayer] settle order failed trade_id=%s err=%v", row.TradeId, err)
 					continue
@@ -413,9 +432,113 @@ func xlayerSettleMatches(order *mdb.Orders, result *xlayerQueryData, toAddress s
 		log.Sugar.Warnf("[xlayer] settle missing payment token trade_id=%s", order.TradeId)
 		return false
 	}
-	if !strings.EqualFold(normalizeXLayerToken(result.PaymentToken.TokenSymbol), normalizeXLayerToken(order.Token)) {
-		log.Sugar.Warnf("[xlayer] settle token mismatch trade_id=%s got=%s want=%s", order.TradeId, result.PaymentToken.TokenSymbol, order.Token)
+	expectedContract, ok := xlayerTokenContract(order.Token)
+	if !ok || !strings.EqualFold(strings.TrimSpace(result.PaymentToken.ChainID), xlayerChainID) {
+		log.Sugar.Warnf("[xlayer] settle chain/token unsupported trade_id=%s chain_id=%s token=%s", order.TradeId, result.PaymentToken.ChainID, order.Token)
+		return false
+	}
+	if result.PaymentToken.TokenDecimal != xlayerTokenDecimals || !strings.EqualFold(strings.TrimSpace(result.PaymentToken.TokenAddress), expectedContract) {
+		log.Sugar.Warnf("[xlayer] settle token contract mismatch trade_id=%s chain_id=%s token_address=%s want=%s", order.TradeId, result.PaymentToken.ChainID, result.PaymentToken.TokenAddress, expectedContract)
 		return false
 	}
 	return true
+}
+
+type xlayerRPCResponse struct {
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type xlayerRPCReceipt struct {
+	Status      string `json:"status"`
+	BlockNumber string `json:"blockNumber"`
+	Logs        []struct {
+		Address string   `json:"address"`
+		Topics  []string `json:"topics"`
+		Data    string   `json:"data"`
+	} `json:"logs"`
+}
+
+type xlayerRPCBlock struct {
+	Timestamp string `json:"timestamp"`
+}
+
+func xlayerRPC(method string, params []interface{}, result interface{}) error {
+	body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		return err
+	}
+	client := http_client.GetHttpClient()
+	var payload xlayerRPCResponse
+	resp, err := client.R().SetHeader("Content-Type", "application/json").SetBody(body).SetResult(&payload).Post(xlayerRPCURL)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode() >= 400 {
+		return fmt.Errorf("xlayer rpc HTTP status %s", resp.Status())
+	}
+	if payload.Error != nil {
+		return fmt.Errorf("xlayer rpc error code=%d: %s", payload.Error.Code, payload.Error.Message)
+	}
+	if len(payload.Result) == 0 || string(payload.Result) == "null" {
+		return fmt.Errorf("xlayer rpc %s returned no result", method)
+	}
+	return json.Unmarshal(payload.Result, result)
+}
+
+// xlayerSettlementBeforeExpiry verifies the settled payment's successful
+// Transfer event and block timestamp before reopening a locally expired order.
+// This recovers payments that reached OKX before expiry but were observed late,
+// while keeping genuinely late payments expired for merchant reconciliation.
+func xlayerSettlementBeforeExpiry(order *mdb.Orders, result *xlayerQueryData, toAddress string) (bool, error) {
+	if order == nil || result == nil || result.PaymentToken == nil || strings.TrimSpace(result.TxHash) == "" {
+		return false, fmt.Errorf("settled payment is missing order, token, or transaction hash")
+	}
+	contract, ok := xlayerTokenContract(order.Token)
+	if !ok {
+		return false, fmt.Errorf("unsupported X Layer token %q", order.Token)
+	}
+	amount, ok := new(big.Int).SetString(strings.TrimSpace(result.PaymentToken.TokenAmount), 10)
+	if !ok || amount.Sign() <= 0 {
+		return false, fmt.Errorf("invalid provider token amount %q", result.PaymentToken.TokenAmount)
+	}
+	var receipt xlayerRPCReceipt
+	if err := xlayerRPC("eth_getTransactionReceipt", []interface{}{result.TxHash}, &receipt); err != nil {
+		return false, err
+	}
+	if !strings.EqualFold(receipt.Status, "0x1") || strings.TrimSpace(receipt.BlockNumber) == "" {
+		return false, fmt.Errorf("X Layer transaction receipt is not successful")
+	}
+	matchedTransfer := false
+	for _, entry := range receipt.Logs {
+		if !strings.EqualFold(strings.TrimSpace(entry.Address), contract) || len(entry.Topics) < 3 || !strings.EqualFold(entry.Topics[0], xlayerTransferTopic) {
+			continue
+		}
+		toTopic := strings.TrimPrefix(strings.TrimSpace(entry.Topics[2]), "0x")
+		if len(toTopic) < 40 || !strings.EqualFold("0x"+toTopic[len(toTopic)-40:], strings.TrimSpace(toAddress)) {
+			continue
+		}
+		dataHex := strings.TrimPrefix(strings.TrimSpace(entry.Data), "0x")
+		transferred, valid := new(big.Int).SetString(dataHex, 16)
+		if valid && transferred.Cmp(amount) == 0 {
+			matchedTransfer = true
+			break
+		}
+	}
+	if !matchedTransfer {
+		return false, fmt.Errorf("X Layer receipt has no matching token transfer to the order address")
+	}
+	var block xlayerRPCBlock
+	if err := xlayerRPC("eth_getBlockByNumber", []interface{}{receipt.BlockNumber, false}, &block); err != nil {
+		return false, err
+	}
+	timestamp, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(block.Timestamp), "0x"), 16, 64)
+	if err != nil || timestamp <= 0 {
+		return false, fmt.Errorf("invalid X Layer block timestamp %q", block.Timestamp)
+	}
+	expiresAt := order.CreatedAt.AddMinutes(config.GetOrderExpirationTime()).Timestamp()
+	return timestamp <= expiresAt, nil
 }

@@ -3380,7 +3380,7 @@ func TestSwitchNetwork_OkPayFromEpayWaitSelectPlaceholder(t *testing.T) {
 	}
 }
 
-func TestSwitchNetwork_EpayChildInheritsOriginalType(t *testing.T) {
+func TestSwitchNetwork_EpayChildReturnsOriginalMerchantOrder(t *testing.T) {
 	e := setupTestEnv(t)
 	tradeID := mustCreateEPayOrder(t, e, "epay-switch-child-type-001", "http://localhost/return", url.Values{
 		"type": {"usdt.tron"},
@@ -3408,18 +3408,39 @@ func TestSwitchNetwork_EpayChildInheritsOriginalType(t *testing.T) {
 	if subOrder.EpayType != "usdt.tron" {
 		t.Fatalf("sub-order epay_type = %q, want usdt.tron", subOrder.EpayType)
 	}
-	apiKeyRow, err := data.GetApiKeyByID(subOrder.ApiKeyID)
-	if err != nil {
-		t.Fatalf("load api key: %v", err)
+	childReturn := "/pay/return/" + subTradeID
+	pending := doGet(e, childReturn)
+	if pending.Code != http.StatusFound || pending.Header().Get("Location") != "/pay/checkout-counter/"+subTradeID {
+		t.Fatalf("unpaid child return: %d %q", pending.Code, pending.Header().Get("Location"))
 	}
-	// Verify the callback format after this child has settled.
-	subOrder.Status = mdb.StatusPaySuccess
-	params, err := service.BuildEPayResultParams(subOrder, apiKeyRow)
-	if err != nil {
-		t.Fatalf("BuildEPayResultParams(): %v", err)
+	if err := service.OrderProcessing(&request.OrderProcessingRequest{
+		TradeId: subTradeID, Network: subOrder.Network, Token: subOrder.Token,
+		Currency: subOrder.Currency, ReceiveAddress: subOrder.ReceiveAddress,
+		Amount: subOrder.ActualAmount, BlockTransactionId: "epay-switched-payment",
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if params["type"] != "usdt.tron" {
-		t.Fatalf("callback type = %q, want usdt.tron", params["type"])
+	child := doGet(e, childReturn)
+	parent := doGet(e, "/pay/return/"+tradeID)
+	location := child.Header().Get("Location")
+	if child.Code != http.StatusFound || parent.Code != http.StatusFound || location != parent.Header().Get("Location") {
+		t.Fatalf("paid child and parent should return the same signed merchant URL: child=%s parent=%s", location, parent.Header().Get("Location"))
+	}
+	target, err := url.Parse(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := target.Query()
+	if q.Get("trade_no") != tradeID || q.Get("out_trade_no") != "epay-switch-child-type-001" || q.Get("type") != "usdt.tron" || q.Get("sign") == "" {
+		t.Fatalf("unexpected merchant return parameters: %v", q)
+	}
+	// A paid attempt alone must never sign success for an unpaid merchant order.
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", tradeID).Update("status", mdb.StatusWaitPay).Error; err != nil {
+		t.Fatal(err)
+	}
+	rejected := doGet(e, childReturn)
+	if rejected.Code != http.StatusBadRequest || rejected.Header().Get("Location") != "" {
+		t.Fatalf("inconsistent payment state returned %d %q", rejected.Code, rejected.Header().Get("Location"))
 	}
 }
 

@@ -162,6 +162,19 @@ func ResolveEPayReturnRedirect(tradeID string) (*EPayReturnRedirect, error) {
 		}, nil
 	}
 
+	if order.ParentTradeId != "" {
+		// The cashier follows the paid attempt. The merchant identifies the
+		// sale by the parent order, which also signs its asynchronous notice.
+		parent, err := GetOrderInfoByTradeId(order.ParentTradeId)
+		if err != nil {
+			return nil, err
+		}
+		if parent.ApiKeyID != order.ApiKeyID {
+			return nil, constant.EPayReturnSignatureErr
+		}
+		order = parent
+	}
+
 	rawMerchantURL := strings.TrimSpace(order.RedirectUrl)
 	if rawMerchantURL == "" {
 		return nil, constant.OrderRedirectURLErr
