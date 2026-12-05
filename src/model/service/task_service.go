@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dromara/carbon/v2"
+
 	"github.com/GMWalletApp/epusdt/model/data"
 	"github.com/GMWalletApp/epusdt/model/mdb"
 	"github.com/GMWalletApp/epusdt/notify"
@@ -94,7 +96,7 @@ func sendPaymentNotification(order *mdb.Orders) {
 			"├ 订单号：<code>%s</code>\n"+
 			"├ 网络：<code>%s</code>\n"+
 			"└ 钱包地址：<code>%s</code>\n\n"+
-			"⏰ <b>时间信息</b>\n"+
+			"⏰ <b>时间信息（服务器本地时间）</b>\n"+
 			"├ 创建时间：%s\n"+
 			"└ 支付时间：%s",
 		order.Amount,
@@ -105,8 +107,8 @@ func sendPaymentNotification(order *mdb.Orders) {
 		order.OrderId,
 		networkDisplay(order.Network),
 		order.ReceiveAddress,
-		order.CreatedAt.ToDateTimeString(),
-		order.UpdatedAt.ToDateTimeString(),
+		order.CreatedAt.ToDateTimeString(carbon.Local),
+		order.UpdatedAt.ToDateTimeString(carbon.Local),
 	)
 	notify.Dispatch(mdb.NotifyEventPaySuccess, msg)
 }
