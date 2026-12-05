@@ -70,9 +70,12 @@ func TestSendPaymentNotificationUsesLatestOrderUpdatedAt(t *testing.T) {
 		t.Fatalf("seed order: %v", err)
 	}
 
-	const createdAt = "2026-04-27 09:00:00"
-	const staleUpdatedAt = "2026-04-27 09:01:00"
-	const paidAt = "2026-04-27 10:20:30"
+	createdTime := time.Date(2026, time.April, 27, 6, 51, 20, 0, time.UTC)
+	staleUpdatedTime := time.Date(2026, time.April, 27, 14, 51, 20, 0, time.FixedZone("CST", 8*60*60))
+	paidTime := time.Date(2026, time.April, 27, 14, 52, 34, 0, time.FixedZone("CST", 8*60*60))
+	createdAt := createdTime.String()
+	staleUpdatedAt := staleUpdatedTime.String()
+	paidAt := paidTime.String()
 	if err := dao.Mdb.Exec("UPDATE orders SET created_at = ?, updated_at = ? WHERE trade_id = ?", createdAt, staleUpdatedAt, order.TradeId).Error; err != nil {
 		t.Fatalf("set initial timestamps: %v", err)
 	}
@@ -90,11 +93,17 @@ func TestSendPaymentNotificationUsesLatestOrderUpdatedAt(t *testing.T) {
 
 	select {
 	case text := <-got:
-		if !strings.Contains(text, "支付时间："+paidAt) {
-			t.Fatalf("notification payment time = %q, want %s", text, paidAt)
+		const layout = "2006-01-02 15:04:05"
+		expectedCreatedAt := "创建时间：" + createdTime.In(time.Local).Format(layout)
+		expectedPaidAt := "支付时间：" + paidTime.In(time.Local).Format(layout)
+		if !strings.Contains(text, expectedCreatedAt) {
+			t.Fatalf("notification created time = %q, want %s", text, expectedCreatedAt)
 		}
-		if strings.Contains(text, "支付时间："+staleUpdatedAt) {
-			t.Fatalf("notification used stale payment time: %q", text)
+		if !strings.Contains(text, expectedPaidAt) {
+			t.Fatalf("notification payment time = %q, want %s", text, expectedPaidAt)
+		}
+		if !strings.Contains(text, "时间信息（服务器本地时间）") {
+			t.Fatalf("notification does not identify the server's local timezone: %q", text)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for notification")
