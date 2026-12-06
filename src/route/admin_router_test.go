@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1882,6 +1883,90 @@ func TestAdminSettings_DefaultRateRefreshReturnsPerBaseResults(t *testing.T) {
 	}
 	if !cny.LastRefreshOK || usd.LastRefreshOK || usd.LastError == "" {
 		t.Fatalf("persisted per-base states: cny=%#v usd=%#v", cny, usd)
+	}
+}
+
+func TestAdminSettings_DefaultRateStatusAndRefreshIgnoreOrphanCaches(t *testing.T) {
+	e, token := setupAdminTestEnv(t)
+	const provider = "https://rates.example.test"
+	for _, setting := range []struct{ key, value, typ string }{
+		{mdb.SettingKeyRateMode, config.RateModeAuto, mdb.SettingTypeString},
+		{mdb.SettingKeyRateApiUrl, provider, mdb.SettingTypeString},
+		{mdb.SettingKeyRateForcedRateList, `{"cny":{"usdt":0.14},"eur":{"usdt":0.9}}`, mdb.SettingTypeJSON},
+	} {
+		if err := data.SetSetting(mdb.SettingGroupRate, setting.key, setting.value, setting.typ); err != nil {
+			t.Fatalf("set %s: %v", setting.key, err)
+		}
+	}
+	for _, currency := range []string{"CNY", "TRX"} {
+		order := mdb.Orders{TradeId: "rate-base-" + strings.ToLower(currency), OrderId: "rate-base-" + strings.ToLower(currency), Currency: currency}
+		if err := dao.Mdb.Create(&order).Error; err != nil {
+			t.Fatalf("create %s order: %v", currency, err)
+		}
+	}
+	lastSuccess := time.Now().Add(-time.Hour)
+	for _, cache := range []mdb.RateCache{
+		{Base: "cny", Rates: `{"usdt":0.14}`, SourceURL: provider, LastSuccessAt: &lastSuccess, LastAttemptAt: &lastSuccess, LastRefreshOK: true},
+		{Base: "usd", Rates: `{"usdt":1}`, SourceURL: provider, LastSuccessAt: &lastSuccess, LastAttemptAt: &lastSuccess, LastRefreshOK: true},
+		{Base: "orphan", Rates: `{}`, LastAttemptAt: &lastSuccess, LastError: "old unrelated failure"},
+		{Base: "legacy", Rates: `{"a":1}`, SourceURL: "https://old-provider.example", LastSuccessAt: &lastSuccess, LastAttemptAt: &lastSuccess, LastRefreshOK: true},
+	} {
+		if err := dao.Mdb.Create(&cache).Error; err != nil {
+			t.Fatalf("create %s cache: %v", cache.Base, err)
+		}
+	}
+
+	requested := make(chan string, 3)
+	originalFactory := http_client.ClientFactory
+	t.Cleanup(func() { http_client.ClientFactory = originalFactory })
+	http_client.ClientFactory = func() *resty.Client {
+		return resty.NewWithClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			requested <- r.URL.Path
+			base := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".json")
+			body := fmt.Sprintf(`{%q:{"usdt":0.15}}`, base)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		})})
+	}
+
+	statusResponse := assertOK(t, doGetAdmin(e, "/admin/api/v1/settings/rate/status", token))
+	statusBases := statusResponse["data"].(map[string]interface{})["bases"].([]interface{})
+	shown := make(map[string]bool, len(statusBases))
+	for _, raw := range statusBases {
+		shown[raw.(map[string]interface{})["base"].(string)] = true
+	}
+	if !shown["cny"] || !shown["eur"] || shown["usd"] || shown["orphan"] || shown["legacy"] {
+		t.Fatalf("rate status included unexpected cache rows: %v", shown)
+	}
+	for _, raw := range statusBases {
+		base := raw.(map[string]interface{})
+		if base["base"] == "eur" && (base["is_stale"] != true || base["last_success_at"] != nil) {
+			t.Fatalf("uncached active base status = %v, want stale with no successful timestamp", base)
+		}
+	}
+
+	response := assertOK(t, doPostAdmin(e, "/admin/api/v1/settings/rate/refresh", map[string]interface{}{}, token))
+	results := response["data"].([]interface{})
+	refreshed := make(map[string]bool, len(results))
+	for _, raw := range results {
+		item := raw.(map[string]interface{})
+		refreshed[item["base"].(string)] = item["ok"].(bool)
+	}
+	if len(refreshed) != 3 || !refreshed["cny"] || !refreshed["trx"] || !refreshed["eur"] || refreshed["usd"] {
+		t.Fatalf("default refresh results = %v, want only active bases cny/eur/trx", refreshed)
+	}
+	paths := make([]string, 0, 3)
+	for range 3 {
+		paths = append(paths, <-requested)
+	}
+	slices.Sort(paths)
+	if want := []string{"/cny.json", "/eur.json", "/trx.json"}; !slices.Equal(paths, want) {
+		t.Fatalf("default refresh requested %v, want %v", paths, want)
 	}
 }
 
