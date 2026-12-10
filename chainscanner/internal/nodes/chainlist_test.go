@@ -138,6 +138,59 @@ func TestChainListRefreshLifecycle(t *testing.T) {
 	}
 }
 
+func TestChainListRefreshFiltersNetworks(t *testing.T) {
+	ctx := context.Background()
+	store, err := engine.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r, err := NewNodeRegistry(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `[{"chainId":8453,"rpc":[{"url":"https://base.example"}]},{"chainId":1,"rpc":[{"url":"https://ethereum.example"}]}]`)
+	}))
+	defer catalog.Close()
+	var probes atomic.Int32
+	probe := func(_ context.Context, n chains.Network) (int64, error) {
+		probes.Add(1)
+		if n.Name != "base" {
+			t.Errorf("disabled network was probed: %+v", n)
+		}
+		return 123, nil
+	}
+	count, err := r.refreshChainListFiltered(ctx, catalog.Client(), catalog.URL, probe, func(network string) bool {
+		return network == "base"
+	})
+	if err != nil || count != 1 || probes.Load() != 1 {
+		t.Fatalf("count=%d probes=%d err=%v", count, probes.Load(), err)
+	}
+	base, err := r.List(ctx, "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseDiscovered bool
+	for _, node := range base {
+		if node.Origin == "chainlist" {
+			baseDiscovered = baseDiscovered || node.URL == "https://base.example"
+		}
+	}
+	if !baseDiscovered {
+		t.Fatalf("base inventory=%v err=%v", base, err)
+	}
+	ethereum, err := r.List(ctx, "ethereum")
+	for _, node := range ethereum {
+		if node.Origin == "chainlist" {
+			t.Fatalf("disabled chain was discovered: %v", node)
+		}
+	}
+	if err != nil {
+		t.Fatalf("disabled inventory=%v err=%v", ethereum, err)
+	}
+}
+
 func TestDiscoveryOwnershipChangedDuringProbe(t *testing.T) {
 	ctx := context.Background()
 	store, err := engine.Open(":memory:")

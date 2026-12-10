@@ -27,11 +27,18 @@ var benchNetworks = []struct{ network, slug, protocol string }{
 }
 
 func (r *NodeRegistry) refreshOpenChainBench(ctx context.Context, client *http.Client) {
+	r.refreshOpenChainBenchFiltered(ctx, client, nil)
+}
+
+func (r *NodeRegistry) refreshOpenChainBenchFiltered(ctx context.Context, client *http.Client, filter DiscoveryFilter) {
 	round, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	for _, chain := range benchNetworks {
 		if round.Err() != nil {
 			return
+		}
+		if filter != nil && !filter(chain.network) {
+			continue
 		}
 		candidates, err := benchCandidates(round, client, benchMCP, benchSpecs, chain.network, chain.slug, chain.protocol)
 		if err == nil {
