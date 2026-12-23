@@ -9,6 +9,8 @@ import (
 	"fmt"
 	stdmath "math"
 	mathrand "math/rand/v2"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -620,6 +622,8 @@ func submitManualPaymentForOrder(order *mdb.Orders, blockTransactionId string, a
 		if errors.As(err, &rspErr) {
 			return nil, err
 		}
+		// The caller only receives the generic error, so keep the cause here.
+		log.Sugar.Warnf("[order] manual payment verification failed trade_id=%s network=%s err=%s", order.TradeId, order.Network, redactURLs(err.Error()))
 		return nil, constant.ManualPaymentVerifyErr
 	}
 	if err = orderProcessingWithAllowedStatuses(&request.OrderProcessingRequest{
@@ -643,6 +647,20 @@ func submitManualPaymentForOrder(order *mdb.Orders, blockTransactionId string, a
 		Status:             updatedOrder.Status,
 		BlockTransactionId: updatedOrder.BlockTransactionId,
 	}, nil
+}
+
+var urlInText = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"]+`)
+
+// redactURLs reduces every URL in text to scheme and host, because RPC client
+// errors quote node URLs that can carry API keys.
+func redactURLs(text string) string {
+	return urlInText.ReplaceAllStringFunc(text, func(raw string) string {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return "<redacted-url>"
+		}
+		return parsed.Scheme + "://" + parsed.Host
+	})
 }
 
 func validateManualPaymentOrder(order *mdb.Orders) error {
