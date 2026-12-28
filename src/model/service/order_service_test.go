@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	scanner "github.com/GMWalletApp/ChainScanner"
@@ -2019,5 +2020,498 @@ func TestSwitchNetworkDoesNotReuseHostedChildForOnChainTarget(t *testing.T) {
 	resp, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: parent.TradeId, Token: "USDT", Network: mdb.NetworkTron})
 	if !errors.Is(err, constant.SubOrderLimitExceeded) {
 		t.Fatalf("switch returned response=%+v err=%v, want provider-aware sub-order limit", resp, err)
+	}
+}
+
+func TestSwitchNetworkRepeatedAndAlternatingCallsDoNotRenewExpirationOrLocks(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	if err := data.SetSetting("rate", "rate.forced_rate_list", `{"cny":{"usdt":0.1}}`, "json"); err != nil {
+		t.Fatalf("set forced rate: %v", err)
+	}
+	if _, err := data.AddWalletAddress(testutil.TronAddress); err != nil {
+		t.Fatalf("add tron wallet: %v", err)
+	}
+	if _, err := data.AddWalletAddressWithNetwork(mdb.NetworkEthereum, "0x1111111111111111111111111111111111111111"); err != nil {
+		t.Fatalf("add eth wallet: %v", err)
+	}
+
+	parentResp, err := CreateTransaction(newCreateTransactionRequest("adv11-repeat-parent", 10), nil)
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	// Anchor parent 5 minutes in the past with 5 minutes left on its lock.
+	origCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute)
+	origDeadline := origCreatedAt.Add(config.GetOrderExpirationTimeDuration())
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", parentResp.TradeId).
+		UpdateColumn("created_at", origCreatedAt).Error; err != nil {
+		t.Fatalf("backdate parent: %v", err)
+	}
+	if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id = ?", parentResp.TradeId).
+		UpdateColumn("expires_at", origDeadline).Error; err != nil {
+		t.Fatalf("backdate parent lock: %v", err)
+	}
+
+	// Create the unique sub-order; it must inherit parent's original payment window.
+	subResp, err := SwitchNetwork(&request.SwitchNetworkRequest{
+		TradeId: parentResp.TradeId,
+		Token:   "USDT",
+		Network: mdb.NetworkEthereum,
+	})
+	if err != nil {
+		t.Fatalf("create ethereum sub-order: %v", err)
+	}
+	if subResp.TradeId == parentResp.TradeId {
+		t.Fatalf("expected distinct child trade_id, got parent %q", subResp.TradeId)
+	}
+	expectedExpMs := origDeadline.UnixMilli()
+	if subResp.ExpirationTime != expectedExpMs || subResp.CreatedAt != origCreatedAt.UnixMilli() {
+		t.Fatalf("sub-order window = (created=%d, exp=%d), want (%d, %d)",
+			subResp.CreatedAt, subResp.ExpirationTime, origCreatedAt.UnixMilli(), expectedExpMs)
+	}
+
+	var childLockBefore mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", subResp.TradeId).Take(&childLockBefore).Error; err != nil {
+		t.Fatalf("load child lock: %v", err)
+	}
+	if childLockBefore.ExpiresAt.After(origDeadline.Add(time.Second)) {
+		t.Fatalf("child lock expiry %v exceeded parent deadline %v", childLockBefore.ExpiresAt, origDeadline)
+	}
+
+	// Repeatedly alternate between child and parent; timestamps and locks must never move.
+	targets := []struct {
+		network     string
+		wantTradeID string
+		wantAddr    string
+	}{
+		{mdb.NetworkEthereum, subResp.TradeId, subResp.ReceiveAddress},
+		{mdb.NetworkTron, parentResp.TradeId, parentResp.ReceiveAddress},
+		{mdb.NetworkEthereum, subResp.TradeId, subResp.ReceiveAddress},
+		{mdb.NetworkEthereum, subResp.TradeId, subResp.ReceiveAddress},
+		{mdb.NetworkTron, parentResp.TradeId, parentResp.ReceiveAddress},
+	}
+	for i, tc := range targets {
+		resp, err := SwitchNetwork(&request.SwitchNetworkRequest{
+			TradeId: parentResp.TradeId,
+			Token:   "USDT",
+			Network: tc.network,
+		})
+		if err != nil {
+			t.Fatalf("iteration %d (%s): %v", i, tc.network, err)
+		}
+		if resp.TradeId != tc.wantTradeID || resp.ReceiveAddress != tc.wantAddr || !resp.IsSelected {
+			t.Fatalf("iteration %d (%s): got trade=%q addr=%q selected=%v", i, tc.network, resp.TradeId, resp.ReceiveAddress, resp.IsSelected)
+		}
+		if resp.ExpirationTime != expectedExpMs || resp.CreatedAt != origCreatedAt.UnixMilli() {
+			t.Fatalf("iteration %d (%s): expiration/created_at drifted: got (%d, %d), want (%d, %d)",
+				i, tc.network, resp.CreatedAt, resp.ExpirationTime, origCreatedAt.UnixMilli(), expectedExpMs)
+		}
+
+		parentRow, err := data.GetOrderInfoByTradeId(parentResp.TradeId)
+		if err != nil {
+			t.Fatalf("reload parent: %v", err)
+		}
+		childRow, err := data.GetOrderInfoByTradeId(subResp.TradeId)
+		if err != nil {
+			t.Fatalf("reload child: %v", err)
+		}
+		if !parentRow.CreatedAt.StdTime().Equal(origCreatedAt) || !childRow.CreatedAt.StdTime().Equal(origCreatedAt) {
+			t.Fatalf("iteration %d: order created_at mutated: parent=%v child=%v want=%v",
+				i, parentRow.CreatedAt.StdTime(), childRow.CreatedAt.StdTime(), origCreatedAt)
+		}
+		if parentRow.IsSelected != (tc.wantTradeID == parentResp.TradeId) || childRow.IsSelected != (tc.wantTradeID == subResp.TradeId) {
+			t.Fatalf("iteration %d: unexpected is_selected: parent=%v child=%v", i, parentRow.IsSelected, childRow.IsSelected)
+		}
+
+		var parentLock, childLock mdb.TransactionLock
+		if err := dao.RuntimeDB.Where("trade_id = ?", parentResp.TradeId).Take(&parentLock).Error; err != nil {
+			t.Fatalf("reload parent lock: %v", err)
+		}
+		if err := dao.RuntimeDB.Where("trade_id = ?", subResp.TradeId).Take(&childLock).Error; err != nil {
+			t.Fatalf("reload child lock: %v", err)
+		}
+		if !parentLock.ExpiresAt.Equal(origDeadline) {
+			t.Fatalf("iteration %d: parent lock renewed from %v to %v", i, origDeadline, parentLock.ExpiresAt)
+		}
+		if !childLock.ExpiresAt.Equal(childLockBefore.ExpiresAt) {
+			t.Fatalf("iteration %d: child lock renewed from %v to %v", i, childLockBefore.ExpiresAt, childLock.ExpiresAt)
+		}
+	}
+}
+
+func TestSwitchNetworkHostedReuseDoesNotRenewExpirationOrParentLock(t *testing.T) {
+	t.Run("okpay", func(t *testing.T) {
+		cleanup := testutil.SetupTestDatabases(t)
+		defer cleanup()
+
+		if err := data.SetSetting("rate", "rate.forced_rate_list", `{"cny":{"usdt":0.1}}`, "json"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := data.AddWalletAddress(testutil.TronAddress); err != nil {
+			t.Fatal(err)
+		}
+		if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayEnabled, "true", mdb.SettingTypeBool); err != nil {
+			t.Fatal(err)
+		}
+		if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayShopID, "shop-adv11", mdb.SettingTypeString); err != nil {
+			t.Fatal(err)
+		}
+		if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayShopToken, "token-adv11", mdb.SettingTypeString); err != nil {
+			t.Fatal(err)
+		}
+		if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayCallbackURL, "https://example.com/okpay/notify", mdb.SettingTypeString); err != nil {
+			t.Fatal(err)
+		}
+
+		origFactory := http_client.ClientFactory
+		t.Cleanup(func() { http_client.ClientFactory = origFactory })
+		createCalls := 0
+		http_client.ClientFactory = func() *resty.Client {
+			return resty.NewWithClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				createCalls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"status":"success","code":200,"data":{"order_id":"okp-adv11","pay_url":"https://pay.okaypay.test/adv11"}}`)),
+				}, nil
+			})})
+		}
+
+		parentResp, err := CreateTransaction(newCreateTransactionRequest("adv11-okpay-parent", 10), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-6 * time.Minute)
+		origDeadline := origCreatedAt.Add(config.GetOrderExpirationTimeDuration())
+		if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", parentResp.TradeId).
+			UpdateColumn("created_at", origCreatedAt).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id = ?", parentResp.TradeId).
+			UpdateColumn("expires_at", origDeadline).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		first, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: parentResp.TradeId, Token: "USDT", Network: mdb.PaymentProviderOkPay})
+		if err != nil {
+			t.Fatalf("switch to okpay: %v", err)
+		}
+		if first.ExpirationTime != origDeadline.UnixMilli() || first.PaymentUrl != "https://pay.okaypay.test/adv11" {
+			t.Fatalf("first okpay response = %+v, want exp=%d", first, origDeadline.UnixMilli())
+		}
+
+		for i := 0; i < 3; i++ {
+			reused, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: parentResp.TradeId, Token: "USDT", Network: mdb.PaymentProviderOkPay})
+			if err != nil {
+				t.Fatalf("okpay reuse %d: %v", i, err)
+			}
+			if reused.TradeId != first.TradeId || reused.ExpirationTime != origDeadline.UnixMilli() || reused.PaymentUrl != first.PaymentUrl {
+				t.Fatalf("okpay reuse %d drifted: %+v", i, reused)
+			}
+		}
+		if createCalls != 1 {
+			t.Fatalf("okpay create calls = %d, want 1", createCalls)
+		}
+
+		parentRow, err := data.GetOrderInfoByTradeId(parentResp.TradeId)
+		if err != nil || !parentRow.CreatedAt.StdTime().Equal(origCreatedAt) {
+			t.Fatalf("parent created_at drifted: row=%+v err=%v", parentRow, err)
+		}
+		childRow, err := data.GetOrderInfoByTradeId(first.TradeId)
+		if err != nil || !childRow.CreatedAt.StdTime().Equal(origCreatedAt) {
+			t.Fatalf("okpay child created_at drifted: row=%+v err=%v", childRow, err)
+		}
+		var parentLock mdb.TransactionLock
+		if err := dao.RuntimeDB.Where("trade_id = ?", parentResp.TradeId).Take(&parentLock).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !parentLock.ExpiresAt.Equal(origDeadline) {
+			t.Fatalf("parent lock renewed by okpay switch: got %v, want %v", parentLock.ExpiresAt, origDeadline)
+		}
+	})
+
+	t.Run("xlayer", func(t *testing.T) {
+		cleanup := testutil.SetupTestDatabases(t)
+		defer cleanup()
+
+		seedXLayerSettings(t, "")
+		seedXLayerRate(t)
+		if err := data.SetSetting(mdb.SettingGroupXLayer, mdb.SettingKeyXLayerEnabled, "true", mdb.SettingTypeBool); err != nil {
+			t.Fatal(err)
+		}
+		if err := data.SetSetting(mdb.SettingGroupXLayer, mdb.SettingKeyXLayerAllowTokens, "USDT0,USDC", mdb.SettingTypeString); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := data.AddWalletAddress(testutil.TronAddress); err != nil {
+			t.Fatal(err)
+		}
+
+		origFactory := http_client.ClientFactory
+		t.Cleanup(func() { http_client.ClientFactory = origFactory })
+		var gotExpireSeconds int
+		createCalls := 0
+		http_client.ClientFactory = func() *resty.Client {
+			return resty.NewWithClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				createCalls++
+				bodyBytes, _ := io.ReadAll(req.Body)
+				// Extract expireSeconds from JSON payload via simple check
+				var payload struct {
+					ExpireSeconds int `json:"expireSeconds"`
+				}
+				_ = json.Unmarshal(bodyBytes, &payload)
+				gotExpireSeconds = payload.ExpireSeconds
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"paymentIntentId":"pi-adv11","checkoutUrl":"https://web3.okx.com/pay/checkout/adv11"}}`)),
+				}, nil
+			})})
+		}
+
+		parentResp, err := CreateTransaction(newCreateTransactionRequest("adv11-xlayer-parent", 10), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-7 * time.Minute)
+		origDeadline := origCreatedAt.Add(config.GetOrderExpirationTimeDuration())
+		if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", parentResp.TradeId).
+			UpdateColumn("created_at", origCreatedAt).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id = ?", parentResp.TradeId).
+			UpdateColumn("expires_at", origDeadline).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		first, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: parentResp.TradeId, Token: "USDT0", Network: mdb.PaymentProviderXLayer})
+		if err != nil {
+			t.Fatalf("switch to xlayer: %v", err)
+		}
+		if first.ExpirationTime != origDeadline.UnixMilli() {
+			t.Fatalf("first xlayer expiration = %d, want %d", first.ExpirationTime, origDeadline.UnixMilli())
+		}
+		if gotExpireSeconds <= 0 || gotExpireSeconds > 200 {
+			t.Fatalf("xlayer expireSeconds = %d, want bounded to ~180s remaining window", gotExpireSeconds)
+		}
+
+		for i := 0; i < 3; i++ {
+			reused, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: parentResp.TradeId, Token: "USDT0", Network: mdb.PaymentProviderXLayer})
+			if err != nil {
+				t.Fatalf("xlayer reuse %d: %v", i, err)
+			}
+			if reused.TradeId != first.TradeId || reused.ExpirationTime != origDeadline.UnixMilli() {
+				t.Fatalf("xlayer reuse %d drifted: %+v", i, reused)
+			}
+		}
+		if createCalls != 1 {
+			t.Fatalf("xlayer create calls = %d, want 1", createCalls)
+		}
+
+		parentRow, err := data.GetOrderInfoByTradeId(parentResp.TradeId)
+		if err != nil || !parentRow.CreatedAt.StdTime().Equal(origCreatedAt) {
+			t.Fatalf("parent created_at drifted: row=%+v err=%v", parentRow, err)
+		}
+		var parentLock mdb.TransactionLock
+		if err := dao.RuntimeDB.Where("trade_id = ?", parentResp.TradeId).Take(&parentLock).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !parentLock.ExpiresAt.Equal(origDeadline) {
+			t.Fatalf("parent lock renewed by xlayer switch: got %v, want %v", parentLock.ExpiresAt, origDeadline)
+		}
+	})
+}
+
+func TestSwitchNetworkWaitSelectPlaceholderPreservesWindowAndRejectsExpired(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	if err := data.SetSetting("rate", "rate.forced_rate_list", `{"cny":{"usdt":0.1}}`, "json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.AddWalletAddress(testutil.TronAddress); err != nil {
+		t.Fatal(err)
+	}
+
+	req := newCreateTransactionRequest("adv11-placeholder-window", 10)
+	req.Token = ""
+	req.Network = ""
+	placeholder, err := CreateTransaction(req, nil)
+	if err != nil {
+		t.Fatalf("create placeholder: %v", err)
+	}
+
+	origCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-6 * time.Minute)
+	origDeadline := origCreatedAt.Add(config.GetOrderExpirationTimeDuration())
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", placeholder.TradeId).
+		UpdateColumn("created_at", origCreatedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	completed, err := SwitchNetwork(&request.SwitchNetworkRequest{
+		TradeId: placeholder.TradeId,
+		Token:   "USDT",
+		Network: mdb.NetworkTron,
+	})
+	if err != nil {
+		t.Fatalf("complete placeholder: %v", err)
+	}
+	if completed.TradeId != placeholder.TradeId || completed.Status != mdb.StatusWaitPay {
+		t.Fatalf("unexpected completion response: %+v", completed)
+	}
+	if completed.CreatedAt != origCreatedAt.UnixMilli() || completed.ExpirationTime != origDeadline.UnixMilli() {
+		t.Fatalf("placeholder completion extended window: got (created=%d, exp=%d), want (%d, %d)",
+			completed.CreatedAt, completed.ExpirationTime, origCreatedAt.UnixMilli(), origDeadline.UnixMilli())
+	}
+
+	var lockAfterComplete mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", placeholder.TradeId).Take(&lockAfterComplete).Error; err != nil {
+		t.Fatalf("load placeholder lock: %v", err)
+	}
+	if lockAfterComplete.ExpiresAt.After(origDeadline.Add(time.Second)) {
+		t.Fatalf("placeholder lock %v exceeded original deadline %v", lockAfterComplete.ExpiresAt, origDeadline)
+	}
+
+	// Repeating SwitchNetwork after completion must not extend expiration or lock.
+	for i := 0; i < 3; i++ {
+		again, err := SwitchNetwork(&request.SwitchNetworkRequest{
+			TradeId: placeholder.TradeId,
+			Token:   "USDT",
+			Network: mdb.NetworkTron,
+		})
+		if err != nil {
+			t.Fatalf("repeat switch %d: %v", i, err)
+		}
+		if again.ExpirationTime != origDeadline.UnixMilli() || again.CreatedAt != origCreatedAt.UnixMilli() {
+			t.Fatalf("repeat switch %d drifted window: %+v", i, again)
+		}
+	}
+	var lockAfterRepeat mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", placeholder.TradeId).Take(&lockAfterRepeat).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !lockAfterRepeat.ExpiresAt.Equal(lockAfterComplete.ExpiresAt) {
+		t.Fatalf("repeat switch changed lock expiry from %v to %v", lockAfterComplete.ExpiresAt, lockAfterRepeat.ExpiresAt)
+	}
+
+	// An already-timed-out status=4 placeholder must not be revived even before processExpiredOrders runs.
+	expiredReq := newCreateTransactionRequest("adv11-placeholder-expired", 10)
+	expiredReq.Token = ""
+	expiredReq.Network = ""
+	expiredPlaceholder, err := CreateTransaction(expiredReq, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", expiredPlaceholder.TradeId).
+		UpdateColumn("created_at", time.Now().UTC().Add(-config.GetOrderExpirationTimeDuration()-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SwitchNetwork(&request.SwitchNetworkRequest{
+		TradeId: expiredPlaceholder.TradeId,
+		Token:   "USDT",
+		Network: mdb.NetworkTron,
+	}); !errors.Is(err, constant.OrderNotWaitPay) {
+		t.Fatalf("timed-out placeholder switch error = %v, want %v", err, constant.OrderNotWaitPay)
+	}
+	var expiredLocks int64
+	if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id = ?", expiredPlaceholder.TradeId).Count(&expiredLocks).Error; err != nil || expiredLocks != 0 {
+		t.Fatalf("timed-out placeholder acquired lock: count=%d err=%v", expiredLocks, err)
+	}
+}
+
+func TestSwitchNetworkWaitSelectHostedPlaceholderPreservesWindow(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	if err := data.SetSetting("rate", "rate.forced_rate_list", `{"cny":{"usdt":0.1,"usdc":0.1}}`, "json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayEnabled, "true", mdb.SettingTypeBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayShopID, "shop-ph-adv11", mdb.SettingTypeString); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayShopToken, "token-ph-adv11", mdb.SettingTypeString); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.SetSetting(mdb.SettingGroupOkPay, mdb.SettingKeyOkPayCallbackURL, "https://example.com/okpay/notify", mdb.SettingTypeString); err != nil {
+		t.Fatal(err)
+	}
+	seedXLayerSettings(t, "")
+	if err := data.SetSetting(mdb.SettingGroupXLayer, mdb.SettingKeyXLayerEnabled, "true", mdb.SettingTypeBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.SetSetting(mdb.SettingGroupXLayer, mdb.SettingKeyXLayerAllowTokens, "USDT0", mdb.SettingTypeString); err != nil {
+		t.Fatal(err)
+	}
+
+	origFactory := http_client.ClientFactory
+	t.Cleanup(func() { http_client.ClientFactory = origFactory })
+	http_client.ClientFactory = func() *resty.Client {
+		return resty.NewWithClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Host, "okaypay") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"status":"success","code":200,"data":{"order_id":"okp-ph","pay_url":"https://pay.okaypay.test/ph"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"paymentIntentId":"pi-ph","checkoutUrl":"https://web3.okx.com/pay/checkout/ph"}}`)),
+			}, nil
+		})})
+	}
+
+	cases := []struct {
+		name    string
+		network string
+		token   string
+		wantURL string
+	}{
+		{name: "okpay", network: mdb.PaymentProviderOkPay, token: "USDT", wantURL: "https://pay.okaypay.test/ph"},
+		{name: "xlayer", network: mdb.PaymentProviderXLayer, token: "USDT0", wantURL: "https://web3.okx.com/pay/checkout/ph"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newCreateTransactionRequest("adv11-ph-"+tc.name, 10)
+			req.Token = ""
+			req.Network = ""
+			ph, err := CreateTransaction(req, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute)
+			origDeadline := origCreatedAt.Add(config.GetOrderExpirationTimeDuration())
+			if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", ph.TradeId).
+				UpdateColumn("created_at", origCreatedAt).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			first, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: ph.TradeId, Token: tc.token, Network: tc.network})
+			if err != nil {
+				t.Fatalf("complete %s placeholder: %v", tc.name, err)
+			}
+			if first.TradeId != ph.TradeId || first.PaymentUrl != tc.wantURL || first.ExpirationTime != origDeadline.UnixMilli() {
+				t.Fatalf("first %s response = %+v, want exp=%d url=%q", tc.name, first, origDeadline.UnixMilli(), tc.wantURL)
+			}
+			for i := 0; i < 3; i++ {
+				reused, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: ph.TradeId, Token: tc.token, Network: tc.network})
+				if err != nil {
+					t.Fatalf("repeat %s switch %d: %v", tc.name, i, err)
+				}
+				if reused.TradeId != ph.TradeId || reused.ExpirationTime != origDeadline.UnixMilli() || reused.CreatedAt != origCreatedAt.UnixMilli() {
+					t.Fatalf("repeat %s switch %d drifted: %+v", tc.name, i, reused)
+				}
+			}
+			row, err := data.GetOrderInfoByTradeId(ph.TradeId)
+			if err != nil || !row.CreatedAt.StdTime().Equal(origCreatedAt) {
+				t.Fatalf("%s parent created_at drifted: row=%+v err=%v", tc.name, row, err)
+			}
+		})
 	}
 }

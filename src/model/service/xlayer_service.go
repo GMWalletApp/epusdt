@@ -321,6 +321,24 @@ func xlayerExpireSeconds() int {
 	return seconds
 }
 
+// xlayerExpireSecondsForOrder bounds the provider-side order lifetime by the
+// remaining payment window of the parent order so switching cannot extend it.
+func xlayerExpireSecondsForOrder(order *mdb.Orders, now time.Time) int {
+	maxSeconds := xlayerExpireSeconds()
+	remaining := orderRemainingExpiration(order, now)
+	if remaining <= 0 {
+		return 0
+	}
+	seconds := int(remaining / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	if seconds > maxSeconds {
+		return maxSeconds
+	}
+	return seconds
+}
+
 // PollXLayerProviderOrders queries the provider for every pending X Layer
 // provider order and settles the ones that reached status=settled. The
 // provider offers no webhook, so this is the only confirmation path; a

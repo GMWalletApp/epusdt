@@ -248,3 +248,118 @@ func TestProviderSwitchRenewsExistingOnChainReservation(t *testing.T) {
 		t.Fatal("provider switch did not preserve the parent's reservation through its new deadline")
 	}
 }
+
+func TestSelectCheckoutOrderWithoutRenewPreservesTimestampsAndRejectsExpiredFamily(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	parent := seedRenewalOrder(t)
+	origCreatedAt := parent.CreatedAt.StdTime()
+	var lockBefore mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", parent.TradeId).Take(&lockBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	child := &mdb.Orders{
+		BaseModel:      mdb.BaseModel{CreatedAt: parent.CreatedAt},
+		TradeId:        "no-renew-child",
+		OrderId:        "no-renew-child",
+		ParentTradeId:  parent.TradeId,
+		Network:        mdb.NetworkEthereum,
+		Token:          "USDT",
+		ReceiveAddress: "0x1111111111111111111111111111111111111111",
+		ActualAmount:   1.23,
+		Status:         mdb.StatusWaitPay,
+		PayProvider:    mdb.PaymentProviderOnChain,
+	}
+	if err := dao.Mdb.Create(child).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SelectCheckoutOrder(dao.Mdb, parent.TradeId, child, false); err != nil {
+		t.Fatalf("select child without renew: %v", err)
+	}
+	if !child.IsSelected {
+		t.Fatal("expected child to be selected")
+	}
+	reloadedParent, err := GetOrderInfoByTradeId(parent.TradeId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedParent.IsSelected {
+		t.Fatal("expected parent to be unselected")
+	}
+	if !reloadedParent.CreatedAt.StdTime().Equal(origCreatedAt) {
+		t.Fatalf("parent created_at changed: got %v, want %v", reloadedParent.CreatedAt.StdTime(), origCreatedAt)
+	}
+	var lockAfter mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", parent.TradeId).Take(&lockAfter).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !lockAfter.ExpiresAt.Equal(lockBefore.ExpiresAt) {
+		t.Fatalf("parent lock expiry changed: got %v, want %v", lockAfter.ExpiresAt, lockBefore.ExpiresAt)
+	}
+
+	// Expire parent past cutoff (while status is still StatusWaitPay): selecting child must fail closed.
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", parent.TradeId).
+		UpdateColumn("created_at", time.Now().UTC().Add(-15*time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := SelectCheckoutOrder(dao.Mdb, parent.TradeId, child, false); !errors.Is(err, constant.OrderStatusConflict) {
+		t.Fatalf("select child on timed-out parent error = %v, want %v", err, constant.OrderStatusConflict)
+	}
+}
+
+func TestCompleteWaitSelectPreservesCreatedAtAndRejectsExpiredPlaceholder(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	origCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute)
+	placeholder := &mdb.Orders{
+		TradeId:  "placeholder-preserve-created-at",
+		OrderId:  "placeholder-preserve-created-at",
+		Amount:   10,
+		Currency: "CNY",
+		Status:   mdb.StatusWaitSelect,
+	}
+	if err := dao.Mdb.Create(placeholder).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.Mdb.Model(placeholder).UpdateColumn("created_at", origCreatedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := CompleteWaitSelectOrderWithTransaction(dao.Mdb, placeholder.TradeId, mdb.NetworkTron, "USDT", "TTestAddr001", 1.23)
+	if err != nil || !updated {
+		t.Fatalf("complete placeholder: updated=%v err=%v", updated, err)
+	}
+	reloaded, err := GetOrderInfoByTradeId(placeholder.TradeId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Status != mdb.StatusWaitPay {
+		t.Fatalf("status = %d, want %d", reloaded.Status, mdb.StatusWaitPay)
+	}
+	if !reloaded.CreatedAt.StdTime().Equal(origCreatedAt) {
+		t.Fatalf("placeholder created_at changed: got %v, want %v", reloaded.CreatedAt.StdTime(), origCreatedAt)
+	}
+
+	// Timed-out placeholder must not be completed.
+	expiredPlaceholder := &mdb.Orders{
+		TradeId:  "placeholder-expired-reject",
+		OrderId:  "placeholder-expired-reject",
+		Amount:   10,
+		Currency: "CNY",
+		Status:   mdb.StatusWaitSelect,
+	}
+	if err := dao.Mdb.Create(expiredPlaceholder).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.Mdb.Model(expiredPlaceholder).UpdateColumn("created_at", time.Now().UTC().Add(-15*time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	updated, err = CompleteWaitSelectOrderWithTransaction(dao.Mdb, expiredPlaceholder.TradeId, mdb.NetworkTron, "USDT", "TTestAddr001", 1.23)
+	if err != nil || updated {
+		t.Fatalf("expired placeholder completion: updated=%v err=%v, want false/nil", updated, err)
+	}
+}
