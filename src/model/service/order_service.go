@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	scanner "github.com/GMWalletApp/ChainScanner"
 	"github.com/GMWalletApp/epusdt/config"
@@ -476,6 +477,10 @@ func ReserveAvailableWalletAndAmount(tradeID string, network string, token strin
 }
 
 func reserveAvailableWalletAndAmount(tradeID string, network string, token string, amount float64, walletAddress []mdb.WalletAddress) (walletReservation, error) {
+	return reserveAvailableWalletAndAmountWithTTL(tradeID, network, token, amount, walletAddress, config.GetOrderExpirationTimeDuration())
+}
+
+func reserveAvailableWalletAndAmountWithTTL(tradeID string, network string, token string, amount float64, walletAddress []mdb.WalletAddress, expiration time.Duration) (walletReservation, error) {
 	availableAmount := amount
 	amountPrecision := data.GetAmountPrecision()
 	shuffleWalletAddresses(walletAddress)
@@ -491,7 +496,7 @@ func reserveAvailableWalletAndAmount(tradeID string, network string, token strin
 					return walletReservation{}, err
 				}
 			}
-			err := data.LockTransaction(network, normalizedAddress, token, tradeID, targetAmount, config.GetOrderExpirationTimeDuration())
+			err := data.LockTransaction(network, normalizedAddress, token, tradeID, targetAmount, expiration)
 			if err == nil {
 				candidate.Address = normalizedAddress
 				return candidate, nil
@@ -684,6 +689,35 @@ func hasTransactionLock(order *mdb.Orders) bool {
 
 const MaxSubOrders = 1
 
+// orderRemainingExpiration returns how much of the original order payment window
+// remains relative to now, aligned with SQLite's second-precision expiration cutoff
+// and capped to one configured expiration duration.
+func orderRemainingExpiration(order *mdb.Orders, now time.Time) time.Duration {
+	expiration := config.GetOrderExpirationTimeDuration()
+	if order == nil || order.CreatedAt.IsNil() || order.CreatedAt.IsZero() {
+		return expiration
+	}
+	createdAt := order.CreatedAt.StdTime().UTC()
+	nowUTC := now.UTC()
+	if !createdAt.Truncate(time.Second).Add(expiration).After(nowUTC.Truncate(time.Second)) {
+		return 0
+	}
+	remaining := createdAt.Add(expiration).Sub(nowUTC)
+	if remaining > expiration {
+		return expiration
+	}
+	return remaining
+}
+
+// inheritedOrderCreatedAt returns the parent's creation timestamp normalized to UTC
+// so sub-orders share the parent's original payment window and expire together.
+func inheritedOrderCreatedAt(parent *mdb.Orders) carbon.Time {
+	if parent == nil || parent.CreatedAt.IsNil() || parent.CreatedAt.IsZero() {
+		return *carbon.NewTime(carbon.Now(carbon.UTC))
+	}
+	return *carbon.NewTime(carbon.CreateFromStdTime(parent.CreatedAt.StdTime().UTC()))
+}
+
 // SwitchNetwork completes a status=4 placeholder in place, or creates/returns
 // an existing sub-order for a different payment target once the parent is
 // already concrete.
@@ -706,6 +740,9 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		return nil, constant.CannotSwitchSubOrder
 	}
 	if parent.Status != mdb.StatusWaitPay && parent.Status != mdb.StatusWaitSelect {
+		return nil, constant.OrderNotWaitPay
+	}
+	if orderRemainingExpiration(parent, time.Now()) <= 0 {
 		return nil, constant.OrderNotWaitPay
 	}
 
@@ -735,7 +772,7 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		return nil, err
 	}
 	if existing.ID > 0 {
-		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, existing, true); err != nil {
+		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, existing, false); err != nil {
 			return nil, err
 		}
 		return buildCheckoutResponse(existing), nil
@@ -766,7 +803,7 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		return nil, err
 	}
 
-	// 7. Find and lock wallet
+	// 7. Find and lock wallet for only the parent's remaining payment window
 	walletAddress, err := data.GetAvailableWalletAddressByNetwork(network)
 	if err != nil {
 		return nil, err
@@ -775,9 +812,14 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		return nil, constant.NotAvailableWalletAddress
 	}
 
+	remaining := orderRemainingExpiration(parent, time.Now())
+	if remaining <= 0 {
+		return nil, constant.OrderNotWaitPay
+	}
+
 	subTradeID := GenerateCode()
 	amount := math.MustParsePrecFloat64(decimalTokenAmount.InexactFloat64(), data.GetAmountPrecision())
-	wallet, err := reserveAvailableWalletAndAmount(subTradeID, network, token, amount, walletAddress)
+	wallet, err := reserveAvailableWalletAndAmountWithTTL(subTradeID, network, token, amount, walletAddress, remaining)
 	if err != nil {
 		return nil, err
 	}
@@ -786,8 +828,11 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		return nil, constant.NotAvailableAmountErr
 	}
 
-	// 8. Create sub-order
+	// 8. Create sub-order anchored to parent's original payment window
 	subOrder := &mdb.Orders{
+		BaseModel: mdb.BaseModel{
+			CreatedAt: inheritedOrderCreatedAt(parent),
+		},
 		TradeId:         subTradeID,
 		OrderId:         subTradeID, // sub-order uses its own trade_id as order_id (unique constraint)
 		ParentTradeId:   parent.TradeId,
@@ -813,7 +858,7 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		if err := data.CreateOrderWithTransaction(tx, subOrder); err != nil {
 			return err
 		}
-		return data.SelectCheckoutOrder(tx, parent.TradeId, subOrder, true)
+		return data.SelectCheckoutOrder(tx, parent.TradeId, subOrder, false)
 	}); err != nil {
 		_ = data.UnLockTransactionByTradeId(subTradeID)
 		return nil, err
@@ -843,8 +888,13 @@ func completeWaitSelectOrder(parent *mdb.Orders, token string, network string) (
 		return nil, constant.NotAvailableWalletAddress
 	}
 
+	remaining := orderRemainingExpiration(parent, time.Now())
+	if remaining <= 0 {
+		return nil, constant.OrderNotWaitPay
+	}
+
 	amount := math.MustParsePrecFloat64(decimalTokenAmount.InexactFloat64(), data.GetAmountPrecision())
-	wallet, err := reserveAvailableWalletAndAmount(parent.TradeId, network, token, amount, walletAddress)
+	wallet, err := reserveAvailableWalletAndAmountWithTTL(parent.TradeId, network, token, amount, walletAddress, remaining)
 	if err != nil {
 		return nil, err
 	}
@@ -997,7 +1047,7 @@ func switchToOkPay(parent *mdb.Orders, token string) (*response.CheckoutCounterR
 		if providerRow.ID == 0 || strings.TrimSpace(providerRow.PayURL) == "" {
 			return nil, constant.SystemErr
 		}
-		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, parent, true); err != nil {
+		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, parent, false); err != nil {
 			return nil, err
 		}
 		resp := buildCheckoutResponse(parent)
@@ -1017,7 +1067,7 @@ func switchToOkPay(parent *mdb.Orders, token string) (*response.CheckoutCounterR
 		if providerRow.ID == 0 || strings.TrimSpace(providerRow.PayURL) == "" {
 			return nil, constant.SystemErr
 		}
-		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, existing, true); err != nil {
+		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, existing, false); err != nil {
 			return nil, err
 		}
 		resp := buildCheckoutResponse(existing)
@@ -1055,6 +1105,9 @@ func switchToOkPay(parent *mdb.Orders, token string) (*response.CheckoutCounterR
 
 	tx := dao.Mdb.Begin()
 	subOrder := &mdb.Orders{
+		BaseModel: mdb.BaseModel{
+			CreatedAt: inheritedOrderCreatedAt(parent),
+		},
 		TradeId:         subTradeID,
 		OrderId:         subTradeID,
 		ParentTradeId:   parent.TradeId,
@@ -1112,7 +1165,7 @@ func switchToOkPay(parent *mdb.Orders, token string) (*response.CheckoutCounterR
 		_ = data.ExpireOrderByTradeID(subTradeID)
 		return nil, err
 	}
-	if err = data.SelectCheckoutOrder(finalizeTx, parent.TradeId, subOrder, true); err != nil {
+	if err = data.SelectCheckoutOrder(finalizeTx, parent.TradeId, subOrder, false); err != nil {
 		finalizeTx.Rollback()
 		_ = data.MarkProviderOrderFailed(subTradeID, mdb.PaymentProviderOkPay)
 		_ = data.ExpireOrderByTradeID(subTradeID)
@@ -1157,6 +1210,11 @@ func completeWaitSelectXLayerOrder(parent *mdb.Orders, token string) (*response.
 		fiatCurrency = "CNY"
 	}
 
+	expireSeconds := xlayerExpireSecondsForOrder(parent, time.Now())
+	if expireSeconds <= 0 {
+		return nil, constant.OrderNotWaitPay
+	}
+
 	tx := dao.Mdb.Begin()
 	providerRow := &mdb.ProviderOrder{
 		TradeId:         parent.TradeId,
@@ -1178,7 +1236,7 @@ func completeWaitSelectXLayerOrder(parent *mdb.Orders, token string) (*response.
 		return nil, err
 	}
 
-	xlayerOrder, err := createXLayerOrder(parent.TradeId, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, data.GetBrandCashierName(), parent.Name, xlayerExpireSeconds())
+	xlayerOrder, err := createXLayerOrder(parent.TradeId, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, data.GetBrandCashierName(), parent.Name, expireSeconds)
 	if err != nil {
 		_ = data.MarkProviderOrderFailed(parent.TradeId, mdb.PaymentProviderXLayer)
 		return nil, constant.PaymentProviderCreateErr
@@ -1240,7 +1298,7 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 		if providerRow.ID == 0 || strings.TrimSpace(providerRow.PayURL) == "" {
 			return nil, constant.SystemErr
 		}
-		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, parent, true); err != nil {
+		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, parent, false); err != nil {
 			return nil, err
 		}
 		resp := buildCheckoutResponse(parent)
@@ -1260,7 +1318,7 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 		if providerRow.ID == 0 || strings.TrimSpace(providerRow.PayURL) == "" {
 			return nil, constant.SystemErr
 		}
-		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, existing, true); err != nil {
+		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, existing, false); err != nil {
 			return nil, err
 		}
 		resp := buildCheckoutResponse(existing)
@@ -1289,8 +1347,16 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 		fiatCurrency = "CNY"
 	}
 
+	expireSeconds := xlayerExpireSecondsForOrder(parent, time.Now())
+	if expireSeconds <= 0 {
+		return nil, constant.OrderNotWaitPay
+	}
+
 	tx := dao.Mdb.Begin()
 	subOrder := &mdb.Orders{
+		BaseModel: mdb.BaseModel{
+			CreatedAt: inheritedOrderCreatedAt(parent),
+		},
 		TradeId:         subTradeID,
 		OrderId:         subTradeID,
 		ParentTradeId:   parent.TradeId,
@@ -1335,7 +1401,7 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 		return nil, err
 	}
 
-	xlayerOrder, err := createXLayerOrder(subTradeID, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, data.GetBrandCashierName(), parent.Name, xlayerExpireSeconds())
+	xlayerOrder, err := createXLayerOrder(subTradeID, toAddress, fiatAmount, fiatCurrency, token, tokenAmountBaseUnits, data.GetBrandCashierName(), parent.Name, expireSeconds)
 	if err != nil {
 		_ = data.MarkProviderOrderFailed(subTradeID, mdb.PaymentProviderXLayer)
 		_ = data.ExpireOrderByTradeID(subTradeID)
@@ -1349,7 +1415,7 @@ func switchToXLayer(parent *mdb.Orders, token string) (*response.CheckoutCounter
 		_ = data.ExpireOrderByTradeID(subTradeID)
 		return nil, err
 	}
-	if err = data.SelectCheckoutOrder(finalizeTx, parent.TradeId, subOrder, true); err != nil {
+	if err = data.SelectCheckoutOrder(finalizeTx, parent.TradeId, subOrder, false); err != nil {
 		finalizeTx.Rollback()
 		_ = data.MarkProviderOrderFailed(subTradeID, mdb.PaymentProviderXLayer)
 		_ = data.ExpireOrderByTradeID(subTradeID)

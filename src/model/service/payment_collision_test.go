@@ -65,7 +65,7 @@ func TestConcurrentOrdersGetDistinctPaymentTargets(t *testing.T) {
 	t.Logf("%d concurrent orders on one wallet received %d distinct amounts", count, len(seen))
 }
 
-func TestSwitchNetworkExtendsParentAndItsReservation(t *testing.T) {
+func TestSwitchNetworkPreservesParentAndBoundsChildReservation(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	if err := data.ReloadSettings(); err != nil {
@@ -84,61 +84,82 @@ func TestSwitchNetworkExtendsParentAndItsReservation(t *testing.T) {
 	}
 
 	// Model an order created nine minutes ago with one minute left on its lock.
-	now := time.Now()
+	now := time.Now().UTC().Truncate(time.Second)
+	oldCreatedAt := now.Add(-9 * time.Minute)
 	oldExpiry := now.Add(time.Minute)
 	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", parent.TradeId).
-		UpdateColumn("created_at", now.Add(-9*time.Minute).UTC()).Error; err != nil {
+		UpdateColumn("created_at", oldCreatedAt).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id = ?", parent.TradeId).
 		UpdateColumn("expires_at", oldExpiry).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := SwitchNetwork(&request.SwitchNetworkRequest{
+	childResp, err := SwitchNetwork(&request.SwitchNetworkRequest{
 		TradeId: parent.TradeId,
 		Token:   "USDT",
 		Network: mdb.NetworkEthereum,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var lock mdb.TransactionLock
-	if err := dao.RuntimeDB.Where("trade_id = ?", parent.TradeId).Take(&lock).Error; err != nil {
-		t.Fatal(err)
-	}
-	if !lock.ExpiresAt.After(oldExpiry) {
-		t.Fatal("parent reservation was not refreshed")
-	}
-	refreshed, err := data.GetOrderInfoByTradeId(parent.TradeId)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if refreshed.CreatedAt.Timestamp() < now.Unix() {
-		t.Fatal("parent expiration was not refreshed")
-	}
-	if lock.ExpiresAt.Before(refreshed.CreatedAt.StdTime().Add(10 * time.Minute)) {
-		t.Fatal("reservation expires before the refreshed order")
-	}
 
-	// Cleanup at the original deadline must leave the renewed reservation intact.
-	// Compare normalized UTC values: stored lock expiries may carry mixed offsets.
-	if err := dao.RuntimeDB.Where(data.SQLiteTimestampUTCExpr("expires_at")+" <= ?", oldExpiry.UTC().Format("2006-01-02 15:04:05")).
-		Delete(&mdb.TransactionLock{}).Error; err != nil {
+	var parentLock mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", parent.TradeId).Take(&parentLock).Error; err != nil {
 		t.Fatal(err)
 	}
+	if !parentLock.ExpiresAt.Equal(oldExpiry) {
+		t.Fatalf("parent reservation changed: got %v, want %v", parentLock.ExpiresAt, oldExpiry)
+	}
+	parentAfter, err := data.GetOrderInfoByTradeId(parent.TradeId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !parentAfter.CreatedAt.StdTime().Equal(oldCreatedAt) {
+		t.Fatalf("parent created_at changed: got %v, want %v", parentAfter.CreatedAt.StdTime(), oldCreatedAt)
+	}
+	childOrder, err := data.GetOrderInfoByTradeId(childResp.TradeId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !childOrder.CreatedAt.StdTime().Equal(oldCreatedAt) {
+		t.Fatalf("child created_at = %v, want parent's original %v", childOrder.CreatedAt.StdTime(), oldCreatedAt)
+	}
+	var childLock mdb.TransactionLock
+	if err := dao.RuntimeDB.Where("trade_id = ?", childResp.TradeId).Take(&childLock).Error; err != nil {
+		t.Fatal(err)
+	}
+	if childLock.ExpiresAt.After(oldExpiry.Add(time.Second)) {
+		t.Fatalf("child reservation %v exceeded parent's original deadline %v", childLock.ExpiresAt, oldExpiry)
+	}
+
+	// Before the original deadline, the parent's reservation still prevents collisions.
 	next, err := CreateTransaction(newCreateTransactionRequest("audit-next", 1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if next.ReceiveAddress != parent.ReceiveAddress || next.ActualAmount == parent.ActualAmount {
-		t.Fatal("the next order must receive a different amount on the same wallet")
+		t.Fatal("the next order must receive a different amount on the same wallet while parent lock is active")
 	}
-	if refreshed.Status != mdb.StatusWaitPay || next.Status != mdb.StatusWaitPay {
+	if parentAfter.Status != mdb.StatusWaitPay || next.Status != mdb.StatusWaitPay {
 		t.Fatal("both independent parent orders must still be waiting")
+	}
+
+	// At the original deadline, both parent and child reservations are eligible for cleanup.
+	cleanupCutoff := oldExpiry.Add(time.Second).UTC().Format("2006-01-02 15:04:05")
+	if err := dao.RuntimeDB.Where(data.SQLiteTimestampUTCExpr("expires_at")+" <= ?", cleanupCutoff).
+		Delete(&mdb.TransactionLock{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var remaining int64
+	if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).
+		Where("trade_id IN ?", []string{parent.TradeId, childResp.TradeId}).
+		Count(&remaining).Error; err != nil || remaining != 0 {
+		t.Fatalf("parent/child locks still held past original deadline: remaining=%d err=%v", remaining, err)
 	}
 }
 
-func TestSwitchNetworkReusingChildRenewsParentReservation(t *testing.T) {
+func TestSwitchNetworkReusingChildPreservesReservationsAndSelection(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	if err := data.ReloadSettings(); err != nil {
@@ -159,13 +180,15 @@ func TestSwitchNetworkReusingChildRenewsParentReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldCreatedAt := time.Now().UTC().Truncate(time.Second).Add(-9 * time.Minute)
+	oldExpiry := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
 	for _, id := range []string{parent.TradeId, child.TradeId} {
 		if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", id).
-			UpdateColumn("created_at", time.Now().Add(-9*time.Minute).UTC()).Error; err != nil {
+			UpdateColumn("created_at", oldCreatedAt).Error; err != nil {
 			t.Fatal(err)
 		}
 		if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id = ?", id).
-			UpdateColumn("expires_at", time.Now().Add(time.Minute)).Error; err != nil {
+			UpdateColumn("expires_at", oldExpiry).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -179,8 +202,14 @@ func TestSwitchNetworkReusingChildRenewsParentReservation(t *testing.T) {
 			t.Fatal(err)
 		}
 		row, err := data.GetOrderInfoByTradeId(id)
-		if err != nil || row.IsSelected != (id == child.TradeId) || row.CreatedAt.StdTime().Before(time.Now().Add(-time.Minute)) || lock.ExpiresAt.Before(row.CreatedAt.StdTime().Add(10*time.Minute)) {
-			t.Fatalf("inconsistent selection or reservation for %s: %v", id, err)
+		if err != nil || row.IsSelected != (id == child.TradeId) {
+			t.Fatalf("inconsistent selection for %s: row=%+v err=%v", id, row, err)
+		}
+		if !row.CreatedAt.StdTime().Equal(oldCreatedAt) {
+			t.Fatalf("reusing child mutated created_at for %s: got %v, want %v", id, row.CreatedAt.StdTime(), oldCreatedAt)
+		}
+		if !lock.ExpiresAt.Equal(oldExpiry) {
+			t.Fatalf("reusing child mutated lock expiry for %s: got %v, want %v", id, lock.ExpiresAt, oldExpiry)
 		}
 	}
 	// A historical database may have both records marked selected.
@@ -203,9 +232,19 @@ func TestSwitchNetworkReusingChildRenewsParentReservation(t *testing.T) {
 	if err != nil || unselected.IsSelected {
 		t.Fatal("stale child selection", err)
 	}
+	for _, id := range []string{parent.TradeId, child.TradeId} {
+		var lock mdb.TransactionLock
+		if err := dao.RuntimeDB.Where("trade_id = ?", id).Take(&lock).Error; err != nil {
+			t.Fatal(err)
+		}
+		row, err := data.GetOrderInfoByTradeId(id)
+		if err != nil || !row.CreatedAt.StdTime().Equal(oldCreatedAt) || !lock.ExpiresAt.Equal(oldExpiry) {
+			t.Fatalf("switching back to parent mutated timestamps/locks for %s: created_at=%v lock=%v err=%v", id, row.CreatedAt.StdTime(), lock.ExpiresAt, err)
+		}
+	}
 }
 
-func TestSwitchNetworkFailedRenewalRollsBackNewChild(t *testing.T) {
+func TestSwitchNetworkFailedSelectionRollsBackNewChild(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	if err := data.ReloadSettings(); err != nil {
@@ -221,8 +260,15 @@ func TestSwitchNetworkFailedRenewalRollsBackNewChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := data.UnLockTransactionByTradeId(parent.TradeId); err != nil {
-		t.Fatal(err)
+	previousWatch := AcquirePaymentWatch
+	t.Cleanup(func() { AcquirePaymentWatch = previousWatch })
+	// Simulate the parent expiring concurrently right before persisting and selecting the child.
+	AcquirePaymentWatch = func(string, string) (func(), error) {
+		if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", parent.TradeId).
+			UpdateColumn("status", mdb.StatusExpired).Error; err != nil {
+			return nil, err
+		}
+		return func() {}, nil
 	}
 	req := &request.SwitchNetworkRequest{TradeId: parent.TradeId, Token: "USDT", Network: mdb.NetworkEthereum}
 	if _, err := SwitchNetwork(req); !errors.Is(err, constant.OrderStatusConflict) {
@@ -232,9 +278,9 @@ func TestSwitchNetworkFailedRenewalRollsBackNewChild(t *testing.T) {
 	if err != nil || count != 0 {
 		t.Fatalf("failed switch left %d child orders: %v", count, err)
 	}
-	var locks int64
-	if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Count(&locks).Error; err != nil || locks != 0 {
-		t.Fatalf("failed switch leaked %d reservations: %v", locks, err)
+	var childLocks int64
+	if err := dao.RuntimeDB.Model(&mdb.TransactionLock{}).Where("trade_id <> ?", parent.TradeId).Count(&childLocks).Error; err != nil || childLocks != 0 {
+		t.Fatalf("failed switch leaked %d child reservations: %v", childLocks, err)
 	}
 }
 

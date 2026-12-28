@@ -426,12 +426,15 @@ func ExpireSiblingSubOrdersWithTransaction(tx *gorm.DB, parentTradeId string, ex
 		Update("status", mdb.StatusExpired).Error
 }
 
-// SelectCheckoutOrder selects one payable family member atomically. When refreshing
-// a reused on-chain child, both it and the parent must retain their reservations.
-// Hosted children's deadlines remain controlled by their external provider.
+// SelectCheckoutOrder selects one payable family member atomically.
+// When renew is false, it only toggles is_selected for an active non-expired
+// order family without changing created_at or extending transaction locks.
+// When renew is true, it refreshes expiration for the parent (and on-chain
+// child) before updating selection.
 func SelectCheckoutOrder(db *gorm.DB, rootID string, selected *mdb.Orders, renew bool) error {
 	var saved mdb.Orders
 	err := db.Transaction(func(tx *gorm.DB) error {
+		cutoff := orderTimeUTC(time.Now().UTC().Add(-config.GetOrderExpirationTimeDuration()))
 		if renew {
 			if err := RefreshOrderExpirationWithTransaction(tx, rootID); err != nil {
 				return err
@@ -441,10 +444,24 @@ func SelectCheckoutOrder(db *gorm.DB, rootID string, selected *mdb.Orders, renew
 					return err
 				}
 			}
+		} else if selected.TradeId != rootID {
+			var rootCount int64
+			if err := tx.Model(&mdb.Orders{}).
+				Where("trade_id = ? AND COALESCE(parent_trade_id, '') = '' AND status = ?", rootID, mdb.StatusWaitPay).
+				Where(orderCreatedAtUTCExpr+" > ?", cutoff).
+				Count(&rootCount).Error; err != nil {
+				return err
+			}
+			if rootCount != 1 {
+				return constant.OrderStatusConflict
+			}
 		}
-		result := tx.Model(&mdb.Orders{}).Where("trade_id = ? AND status = ?", selected.TradeId, mdb.StatusWaitPay).
-			Where("((trade_id = ? AND COALESCE(parent_trade_id, '') = '') OR parent_trade_id = ?)", rootID, rootID).
-			Update("is_selected", true)
+		updateQuery := tx.Model(&mdb.Orders{}).Where("trade_id = ? AND status = ?", selected.TradeId, mdb.StatusWaitPay).
+			Where("((trade_id = ? AND COALESCE(parent_trade_id, '') = '') OR parent_trade_id = ?)", rootID, rootID)
+		if !renew {
+			updateQuery = updateQuery.Where(orderCreatedAtUTCExpr+" > ?", cutoff)
+		}
+		result := updateQuery.Update("is_selected", true)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -479,12 +496,15 @@ func CompleteWaitSelectOrder(tradeID string, network string, token string, recei
 }
 
 // CompleteWaitSelectOrderWithTransaction fills a placeholder order with concrete chain fields
-// and makes it payable. It only updates status=WaitSelect rows so concurrent
-// switch-network attempts cannot overwrite a payable order.
+// and makes it payable while preserving its original created_at deadline. It only updates
+// non-expired status=WaitSelect rows so concurrent or late switch-network attempts cannot
+// overwrite a payable order or revive an expired placeholder.
 func CompleteWaitSelectOrderWithTransaction(tx *gorm.DB, tradeID string, network string, token string, receiveAddress string, actualAmount float64) (bool, error) {
+	cutoff := orderTimeUTC(time.Now().UTC().Add(-config.GetOrderExpirationTimeDuration()))
 	result := tx.Model(&mdb.Orders{}).
 		Where("trade_id = ?", tradeID).
 		Where("status = ?", mdb.StatusWaitSelect).
+		Where(orderCreatedAtUTCExpr+" > ?", cutoff).
 		Updates(map[string]interface{}{
 			"status":          mdb.StatusWaitPay,
 			"network":         strings.ToLower(strings.TrimSpace(network)),
@@ -492,18 +512,20 @@ func CompleteWaitSelectOrderWithTransaction(tx *gorm.DB, tradeID string, network
 			"receive_address": receiveAddress,
 			"actual_amount":   actualAmount,
 			"is_selected":     false,
-			"created_at":      time.Now().UTC(),
 		})
 	return result.RowsAffected > 0, result.Error
 }
 
 // CompleteWaitSelectOkPayOrderWithTransaction converts a placeholder parent
-// directly into an OkPay order. It intentionally does not create a local chain
-// lock because OkPay owns the hosted payment target.
+// directly into an OkPay order while preserving its original created_at deadline.
+// It intentionally does not create a local chain lock because OkPay owns the
+// hosted payment target.
 func CompleteWaitSelectOkPayOrderWithTransaction(tx *gorm.DB, tradeID string, token string, actualAmount float64) (bool, error) {
+	cutoff := orderTimeUTC(time.Now().UTC().Add(-config.GetOrderExpirationTimeDuration()))
 	result := tx.Model(&mdb.Orders{}).
 		Where("trade_id = ?", tradeID).
 		Where("status = ?", mdb.StatusWaitSelect).
+		Where(orderCreatedAtUTCExpr+" > ?", cutoff).
 		Updates(map[string]interface{}{
 			"status":          mdb.StatusWaitPay,
 			"network":         mdb.PaymentProviderOkPay,
@@ -512,20 +534,22 @@ func CompleteWaitSelectOkPayOrderWithTransaction(tx *gorm.DB, tradeID string, to
 			"actual_amount":   actualAmount,
 			"is_selected":     false,
 			"pay_provider":    mdb.PaymentProviderOkPay,
-			"created_at":      time.Now().UTC(),
 		})
 	return result.RowsAffected > 0, result.Error
 }
 
 // CompleteWaitSelectXLayerOrderWithTransaction converts a placeholder parent
-// directly into an X Layer order. It intentionally does not create a local
-// chain lock because the provider owns the hosted payment target, and the
-// receive address stays empty so the cashier renders the hosted panel
-// (payment_url set, no address) instead of the on-chain address panel.
+// directly into an X Layer order while preserving its original created_at deadline.
+// It intentionally does not create a local chain lock because the provider owns
+// the hosted payment target, and the receive address stays empty so the cashier
+// renders the hosted panel (payment_url set, no address) instead of the on-chain
+// address panel.
 func CompleteWaitSelectXLayerOrderWithTransaction(tx *gorm.DB, tradeID string, token string, actualAmount float64) (bool, error) {
+	cutoff := orderTimeUTC(time.Now().UTC().Add(-config.GetOrderExpirationTimeDuration()))
 	result := tx.Model(&mdb.Orders{}).
 		Where("trade_id = ?", tradeID).
 		Where("status = ?", mdb.StatusWaitSelect).
+		Where(orderCreatedAtUTCExpr+" > ?", cutoff).
 		Updates(map[string]interface{}{
 			"status":          mdb.StatusWaitPay,
 			"network":         mdb.PaymentProviderXLayer,
@@ -534,7 +558,6 @@ func CompleteWaitSelectXLayerOrderWithTransaction(tx *gorm.DB, tradeID string, t
 			"actual_amount":   actualAmount,
 			"is_selected":     false,
 			"pay_provider":    mdb.PaymentProviderXLayer,
-			"created_at":      time.Now().UTC(),
 		})
 	return result.RowsAffected > 0, result.Error
 }
