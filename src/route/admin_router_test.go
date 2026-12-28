@@ -26,6 +26,7 @@ import (
 	appLog "github.com/GMWalletApp/epusdt/util/log"
 	"github.com/go-resty/resty/v2"
 	"github.com/labstack/echo/v4"
+	"github.com/spf13/viper"
 )
 
 const (
@@ -280,12 +281,21 @@ func TestAdminMe(t *testing.T) {
 	}
 }
 
-// TestAdminLogout verifies the /auth/logout route succeeds with a valid token.
+// TestAdminLogout verifies /auth/logout immediately invalidates the old JWT
+// and a subsequent login yields a working token.
 func TestAdminLogout(t *testing.T) {
 	e, token := setupAdminTestEnv(t)
+	assertOK(t, doGetAdmin(e, "/admin/api/v1/auth/me", token))
+
 	rec := doPostAdmin(e, "/admin/api/v1/auth/logout", nil, token)
 	t.Logf("Logout response: %s", rec.Body.String())
 	assertOK(t, rec)
+
+	assertUnauthorized(t, doGetAdmin(e, "/admin/api/v1/auth/me", token))
+	assertUnauthorized(t, doPostAdmin(e, "/admin/api/v1/auth/logout", nil, token))
+
+	newToken := adminLogin(t, e, testAdminUsername, testAdminPassword)
+	assertOK(t, doGetAdmin(e, "/admin/api/v1/auth/me", newToken))
 }
 
 // TestAdminChangePassword verifies the change-password route works correctly.
@@ -297,6 +307,9 @@ func TestAdminChangePassword(t *testing.T) {
 	}, token)
 	t.Logf("ChangePassword response: %s", rec.Body.String())
 	assertOK(t, rec)
+	if rec := doGetAdmin(e, "/admin/api/v1/auth/me", token); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old token remained valid on /auth/me after password change: HTTP %d", rec.Code)
+	}
 	if rec := doGetAdmin(e, "/admin/api/v1/api-keys", token); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("old token remained valid after password change: HTTP %d", rec.Code)
 	}
@@ -312,10 +325,232 @@ func TestAdminChangePassword(t *testing.T) {
 	})
 	var resp2 map[string]interface{}
 	json.Unmarshal(rec2.Body.Bytes(), &resp2)
-	code2, _ := resp2["code"].(float64)
+	code2, _ := resp2["status_code"].(float64)
 	if code2 == 200 {
 		t.Fatal("old password should no longer work after change")
 	}
+}
+
+func doLoginFromIP(e *echo.Echo, remoteAddr, username, password string) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(map[string]interface{}{
+		"username": username,
+		"password": password,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/auth/login", strings.NewReader(string(body)))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertTooManyRequests(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected HTTP 429, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal 429 response: %v", err)
+	}
+	if code, _ := resp["status_code"].(float64); int(code) != http.StatusTooManyRequests {
+		t.Fatalf("status_code = %v, want 429; body=%s", resp["status_code"], rec.Body.String())
+	}
+	if msg, _ := resp["message"].(string); strings.TrimSpace(msg) == "" {
+		t.Fatalf("expected non-empty error message in 429 response: %s", rec.Body.String())
+	}
+}
+
+// TestAdminLogin_RateLimit verifies per-IP and per-account login throttling,
+// isolation across unrelated clients/accounts, and counter reset on success.
+func TestAdminLogin_RateLimit(t *testing.T) {
+	seedUsers := func(t *testing.T) *echo.Echo {
+		t.Helper()
+		e := setupTestEnv(t)
+		for _, u := range []struct {
+			username string
+			password string
+		}{
+			{testAdminUsername, testAdminPassword},
+			{"operator", "operator-pass-123"},
+		} {
+			hash, err := data.HashPassword(u.password)
+			if err != nil {
+				t.Fatalf("HashPassword(%s): %v", u.username, err)
+			}
+			if err := dao.Mdb.Create(&mdb.AdminUser{
+				Username:     u.username,
+				PasswordHash: hash,
+				Status:       mdb.AdminUserStatusEnable,
+			}).Error; err != nil {
+				t.Fatalf("seed user %s: %v", u.username, err)
+			}
+		}
+		return e
+	}
+
+	t.Run("same IP hitting threshold blocks same and different usernames without affecting others", func(t *testing.T) {
+		e := seedUsers(t)
+		const attackerIP = "203.0.113.10:12345"
+
+		for i := 0; i < admin.DefaultLoginRateLimitMaxFailures; i++ {
+			rec := doLoginFromIP(e, attackerIP, testAdminUsername, "wrong-password")
+			assertErrorCode(t, rec, 10025)
+		}
+
+		// Same IP with correct password is blocked with 429.
+		assertTooManyRequests(t, doLoginFromIP(e, attackerIP, testAdminUsername, testAdminPassword))
+		// Same IP switching to a different username is also blocked with 429.
+		assertTooManyRequests(t, doLoginFromIP(e, attackerIP, "operator", "operator-pass-123"))
+
+		// Unrelated IP + unrelated account still logs in normally.
+		assertOK(t, doLoginFromIP(e, "198.51.100.20:54321", "operator", "operator-pass-123"))
+	})
+
+	t.Run("same account across different IPs is throttled case-insensitively", func(t *testing.T) {
+		e := seedUsers(t)
+
+		for i := 0; i < admin.DefaultLoginRateLimitMaxFailures; i++ {
+			ip := fmt.Sprintf("203.0.113.%d:10000", 100+i)
+			username := testAdminUsername
+			if i%2 == 1 {
+				username = " ADMIN "
+			}
+			rec := doLoginFromIP(e, ip, username, "wrong-password")
+			assertErrorCode(t, rec, 10025)
+		}
+
+		// A brand new IP trying the targeted account (even with the valid password) gets 429.
+		assertTooManyRequests(t, doLoginFromIP(e, "198.51.100.55:22222", "Admin", testAdminPassword))
+
+		// Another account from a fresh IP is unaffected.
+		assertOK(t, doLoginFromIP(e, "198.51.100.56:22222", "operator", "operator-pass-123"))
+	})
+
+	t.Run("failures below threshold allow valid login and reset counters", func(t *testing.T) {
+		e := seedUsers(t)
+		const clientIP = "198.51.100.77:33333"
+
+		for i := 0; i < admin.DefaultLoginRateLimitMaxFailures-1; i++ {
+			rec := doLoginFromIP(e, clientIP, testAdminUsername, "wrong-password")
+			assertErrorCode(t, rec, 10025)
+		}
+
+		// Valid login succeeds and clears counters for this IP and account.
+		assertOK(t, doLoginFromIP(e, clientIP, testAdminUsername, testAdminPassword))
+
+		// Full budget of failures is available again before 429 triggers.
+		for i := 0; i < admin.DefaultLoginRateLimitMaxFailures; i++ {
+			rec := doLoginFromIP(e, clientIP, testAdminUsername, "wrong-password")
+			assertErrorCode(t, rec, 10025)
+		}
+		assertTooManyRequests(t, doLoginFromIP(e, clientIP, testAdminUsername, testAdminPassword))
+	})
+}
+
+// TestAdminCORS verifies /admin/api/v1/* restricts CORS to configured origins,
+// disables Allow-Credentials, and keeps non-CORS requests working.
+func TestAdminCORS(t *testing.T) {
+	doCORSRequest := func(e *echo.Echo, method, path, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		if origin != "" {
+			req.Header.Set(echo.HeaderOrigin, origin)
+		}
+		if method == http.MethodOptions {
+			req.Header.Set(echo.HeaderAccessControlRequestMethod, http.MethodPost)
+			req.Header.Set(echo.HeaderAccessControlRequestHeaders, echo.HeaderAuthorization+","+echo.HeaderContentType)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("app_uri origin and extra whitelist allowed without credentials", func(t *testing.T) {
+		e := setupTestEnv(t)
+		t.Setenv(config.AdminCORSOriginsEnvKey, "")
+		viper.Set("app_uri", "https://pay.example.com/subpath")
+		viper.Set(config.AdminCORSOriginsConfigKey, "https://console.example.com, *")
+
+		for _, allowedOrigin := range []string{"https://pay.example.com", "https://console.example.com"} {
+			rec := doCORSRequest(e, http.MethodGet, "/admin/api/v1/auth/init-password-hash", allowedOrigin)
+			assertOK(t, rec)
+			if got := rec.Header().Get(echo.HeaderAccessControlAllowOrigin); got != allowedOrigin {
+				t.Fatalf("GET ACAO for %q = %q, want %q", allowedOrigin, got, allowedOrigin)
+			}
+			if got := rec.Header().Get(echo.HeaderAccessControlAllowCredentials); strings.EqualFold(got, "true") {
+				t.Fatalf("GET ACAC for %q = %q, must not be true", allowedOrigin, got)
+			}
+
+			pre := doCORSRequest(e, http.MethodOptions, "/admin/api/v1/auth/login", allowedOrigin)
+			if pre.Code != http.StatusNoContent {
+				t.Fatalf("OPTIONS status for %q = %d, want 204", allowedOrigin, pre.Code)
+			}
+			if got := pre.Header().Get(echo.HeaderAccessControlAllowOrigin); got != allowedOrigin {
+				t.Fatalf("OPTIONS ACAO for %q = %q, want %q", allowedOrigin, got, allowedOrigin)
+			}
+			if got := pre.Header().Get(echo.HeaderAccessControlAllowCredentials); strings.EqualFold(got, "true") {
+				t.Fatalf("OPTIONS ACAC for %q = %q, must not be true", allowedOrigin, got)
+			}
+			if got := pre.Header().Get(echo.HeaderAccessControlAllowMethods); !strings.Contains(got, http.MethodPost) {
+				t.Fatalf("OPTIONS ACAM = %q, expected POST", got)
+			}
+			if got := pre.Header().Get(echo.HeaderAccessControlAllowHeaders); !strings.Contains(got, echo.HeaderAuthorization) {
+				t.Fatalf("OPTIONS ACAH = %q, expected Authorization", got)
+			}
+		}
+
+		// Malicious / unlisted origins must never receive ACAO.
+		for _, evilOrigin := range []string{
+			"https://evil.example.com",
+			"https://pay.example.com.evil.com",
+			"http://pay.example.com",
+			"null",
+		} {
+			rec := doCORSRequest(e, http.MethodGet, "/admin/api/v1/auth/init-password-hash", evilOrigin)
+			if got := rec.Header().Get(echo.HeaderAccessControlAllowOrigin); got != "" {
+				t.Fatalf("GET ACAO for disallowed origin %q = %q, want empty", evilOrigin, got)
+			}
+			if got := rec.Header().Get(echo.HeaderAccessControlAllowCredentials); strings.EqualFold(got, "true") {
+				t.Fatalf("GET ACAC for disallowed origin %q = %q, must not be true", evilOrigin, got)
+			}
+
+			pre := doCORSRequest(e, http.MethodOptions, "/admin/api/v1/auth/login", evilOrigin)
+			if got := pre.Header().Get(echo.HeaderAccessControlAllowOrigin); got != "" {
+				t.Fatalf("OPTIONS ACAO for disallowed origin %q = %q, want empty", evilOrigin, got)
+			}
+		}
+
+		// Request without Origin header works normally.
+		noOrigin := doCORSRequest(e, http.MethodGet, "/admin/api/v1/auth/init-password-hash", "")
+		assertOK(t, noOrigin)
+		if got := noOrigin.Header().Get(echo.HeaderAccessControlAllowOrigin); got != "" {
+			t.Fatalf("ACAO without Origin header = %q, want empty", got)
+		}
+	})
+
+	t.Run("env ADMIN_CORS_ORIGINS adds allowed origin", func(t *testing.T) {
+		e := setupTestEnv(t)
+		viper.Set("app_uri", "https://pay.example.com")
+		t.Setenv(config.AdminCORSOriginsEnvKey, "https://env-admin.example.com:8443")
+
+		rec := doCORSRequest(e, http.MethodGet, "/admin/api/v1/auth/init-password-hash", "https://env-admin.example.com:8443")
+		assertOK(t, rec)
+		if got := rec.Header().Get(echo.HeaderAccessControlAllowOrigin); got != "https://env-admin.example.com:8443" {
+			t.Fatalf("ACAO = %q, want env origin", got)
+		}
+	})
+
+	t.Run("empty app_uri and empty whitelist disallow all origins", func(t *testing.T) {
+		e := setupTestEnv(t)
+		t.Setenv(config.AdminCORSOriginsEnvKey, "")
+		viper.Set("app_uri", "")
+		viper.Set(config.AdminCORSOriginsConfigKey, "")
+
+		rec := doCORSRequest(e, http.MethodGet, "/admin/api/v1/auth/init-password-hash", "http://localhost:8080")
+		if got := rec.Header().Get(echo.HeaderAccessControlAllowOrigin); got != "" {
+			t.Fatalf("ACAO with empty config = %q, want empty", got)
+		}
+	})
 }
 
 // TestAdminInitialPasswordMetadataFlow verifies that the public plaintext route

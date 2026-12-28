@@ -1,11 +1,15 @@
 package admin
 
 import (
+	"errors"
+	"net/http"
+
 	"github.com/GMWalletApp/epusdt/model/data"
 	"github.com/GMWalletApp/epusdt/model/mdb"
 	"github.com/GMWalletApp/epusdt/util/constant"
 	appjwt "github.com/GMWalletApp/epusdt/util/jwt"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 // LoginRequest is the payload for admin login.
@@ -51,14 +55,21 @@ func (c *BaseAdminController) Login(ctx echo.Context) error {
 	if err := c.ValidateStruct(ctx, req); err != nil {
 		return c.FailJson(ctx, err)
 	}
+	clientIP := ctx.RealIP()
+	limiter := c.getLoginLimiter()
+	if limiter.IsLimited(clientIP, req.Username) {
+		return c.FailJson(ctx, echo.NewHTTPError(http.StatusTooManyRequests, "too many login attempts, please try again later"))
+	}
 	user, err := data.GetAdminUserByUsername(req.Username)
 	if err != nil {
 		return c.FailJson(ctx, err)
 	}
 	if user.ID == 0 || !data.VerifyPassword(user.PasswordHash, req.Password) {
+		limiter.RecordFailure(clientIP, req.Username)
 		return c.FailJson(ctx, constant.AdminInvalidCredentialErr)
 	}
 	if user.Status != mdb.AdminUserStatusEnable {
+		limiter.RecordFailure(clientIP, req.Username)
 		return c.FailJson(ctx, constant.AdminUserDisabledErr)
 	}
 	token, err := appjwt.Sign(user.ID, user.Username, user.SessionVersion)
@@ -69,6 +80,7 @@ func (c *BaseAdminController) Login(ctx echo.Context) error {
 	if err != nil {
 		return c.FailJson(ctx, err)
 	}
+	limiter.Reset(clientIP, req.Username)
 	return c.SucJson(ctx, LoginResponse{
 		Token:    token,
 		Username: user.Username,
@@ -93,8 +105,8 @@ func (c *BaseAdminController) GetInitialPasswordHash(ctx echo.Context) error {
 	return c.SucJson(ctx, info)
 }
 
-// Logout is a no-op stub — tokens are stateless and the frontend
-// discards them. Kept for API symmetry with the documented spec.
+// Logout invalidates the current admin user's active JWT sessions by
+// incrementing session_version.
 // @Summary      Admin logout
 // @Description  Logout (no-op, frontend discards token)
 // @Tags         Admin Auth
@@ -103,6 +115,16 @@ func (c *BaseAdminController) GetInitialPasswordHash(ctx echo.Context) error {
 // @Success      200 {object} response.ApiResponse
 // @Router       /admin/api/v1/auth/logout [post]
 func (c *BaseAdminController) Logout(ctx echo.Context) error {
+	uid := currentAdminUserID(ctx)
+	if uid == 0 {
+		return c.FailJson(ctx, constant.AdminUnauthorizedErr)
+	}
+	if err := data.RevokeAdminUserSessions(uid); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.FailJson(ctx, constant.AdminUserNotFoundErr)
+		}
+		return c.FailJson(ctx, err)
+	}
 	return c.SucJson(ctx, nil)
 }
 

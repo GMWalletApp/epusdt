@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/GMWalletApp/epusdt/config"
+	"github.com/GMWalletApp/epusdt/controller/admin"
 	"github.com/GMWalletApp/epusdt/middleware"
 	"github.com/GMWalletApp/epusdt/model/dao"
 	"github.com/GMWalletApp/epusdt/model/data"
@@ -95,6 +96,7 @@ func setupTestEnv(t *testing.T) *echo.Echo {
 	// reset the settings cache so stale entries from a prior test don't leak
 	_ = data.ReloadSettings()
 	data.ResetRpcRuntimeStatsForTest()
+	admin.ResetLoginRateLimiterForTest()
 	config.SettingsGetString = func(key string) string {
 		return data.GetSettingString(key, "")
 	}
@@ -108,6 +110,7 @@ func setupTestEnv(t *testing.T) *echo.Echo {
 		config.RateCacheLoadAll = nil
 		config.RateCacheSave = nil
 		config.ResetRateCacheRuntime()
+		admin.ResetLoginRateLimiterForTest()
 	})
 	if err := data.SetSetting("rate", "rate.forced_rate_list", `{"cny":{"usdt":0.14285714285714285}}`, "json"); err != nil {
 		t.Fatalf("seed rate.forced_rate_list: %v", err)
