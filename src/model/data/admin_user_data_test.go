@@ -1,11 +1,13 @@
 package data
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/GMWalletApp/epusdt/internal/testutil"
 	"github.com/GMWalletApp/epusdt/model/dao"
 	"github.com/GMWalletApp/epusdt/model/mdb"
+	"gorm.io/gorm"
 )
 
 func TestUpsertSettingRowRestoresSoftDeletedSetting(t *testing.T) {
@@ -263,5 +265,39 @@ END;
 	}
 	if got != password {
 		t.Fatalf("initial password after retry = %q, want %q", got, password)
+	}
+}
+
+func TestRevokeAdminUserSessionsIncrementsVersion(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	hash, err := HashPassword("valid-admin-pass-123")
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	user := &mdb.AdminUser{
+		Username:       defaultAdminUsername,
+		PasswordHash:   hash,
+		Status:         mdb.AdminUserStatusEnable,
+		SessionVersion: 2,
+	}
+	if err := dao.Mdb.Create(user).Error; err != nil {
+		t.Fatalf("create admin user: %v", err)
+	}
+
+	if err := RevokeAdminUserSessions(user.ID); err != nil {
+		t.Fatalf("revoke sessions: %v", err)
+	}
+	reloaded, err := GetAdminUserByID(user.ID)
+	if err != nil {
+		t.Fatalf("reload admin user: %v", err)
+	}
+	if reloaded.SessionVersion != 3 {
+		t.Fatalf("session_version = %d, want 3", reloaded.SessionVersion)
+	}
+
+	if err := RevokeAdminUserSessions(999999); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("revoke missing user err = %v, want gorm.ErrRecordNotFound", err)
 	}
 }

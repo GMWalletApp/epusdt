@@ -357,6 +357,23 @@ func UpdateAdminUserPassword(id uint64, newPlain string) error {
 	return nil
 }
 
+// RevokeAdminUserSessions increments session_version for an admin user so all
+// previously issued JWTs are immediately rejected by CheckAdminJWT.
+func RevokeAdminUserSessions(id uint64) error {
+	return dao.Mdb.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&mdb.AdminUser{}).
+			Where("id = ?", id).
+			Update("session_version", gorm.Expr("session_version + 1"))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+}
+
 // TouchAdminUserLastLogin stamps last_login_at to now.
 func TouchAdminUserLastLogin(id uint64) error {
 	return dao.Mdb.Model(&mdb.AdminUser{}).
