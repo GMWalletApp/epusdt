@@ -17,7 +17,7 @@ import (
 
 // Keep the pinned scanner's API (including hash lookup) identical to
 // standalone mode. Its listener and credentials are private to this process.
-func startEmbeddedScanner(ctx context.Context, path string, networks []scanner.Network) (config.ScannerConnection, func(), error) {
+func startEmbeddedScanner(ctx context.Context, path string, networks []scanner.Network, filters ...func(string) bool) (config.ScannerConnection, func(), error) {
 	// The node registry may contain private RPC URLs.
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -56,7 +56,11 @@ func startEmbeddedScanner(ctx context.Context, path string, networks []scanner.N
 		}
 	})
 	if len(networks) > 0 {
-		workers.Go(func() { registry.RunChainList(ctx) })
+		var filter func(string) bool
+		if len(filters) > 0 {
+			filter = filters[0]
+		}
+		workers.Go(func() { registry.RunChainListFiltered(ctx, filter) })
 	}
 	for _, network := range networks {
 		workers.Go(func() { registry.Run(ctx, network) })

@@ -86,7 +86,7 @@ func startLocalScanner(ctx context.Context) (config.ScannerConnection, func(), e
 			networks = append(networks, scanner.Network{Name: chain.Network, Confirmations: int64(chain.MinConfirmations), IntervalSeconds: chain.ScanIntervalSec})
 		}
 	}
-	return startEmbeddedScanner(ctx, filepath.Join(config.RuntimePath, "chainscanner.sqlite"), networks)
+	return startEmbeddedScanner(ctx, filepath.Join(config.RuntimePath, "chainscanner.sqlite"), networks, data.IsChainEnabled)
 }
 
 func startPaymentFeed(ctx context.Context, workers *sync.WaitGroup, connection config.ScannerConnection) error {

@@ -19,20 +19,39 @@ import (
 
 const chainListURL = "https://chainlist.org/rpcs.json"
 
+// DiscoveryFilter limits public directory refreshes without changing the
+// standalone scanner's full discovery mode.
+type DiscoveryFilter func(string) bool
+
 func isDiscoveryOrigin(origin string) bool {
 	return origin == "chainlist" || origin == "openchainbench" || origin == "comparenodes"
 }
 
 // RunChainList refreshes the node inventory independently of the scan workers.
 func (r *NodeRegistry) RunChainList(ctx context.Context) {
+	r.runChainList(ctx, nil)
+}
+
+// RunChainListFiltered refreshes the inventory while limiting public directory
+// requests to networks accepted by filter. It is used by embedded consumers
+// whose enabled chains can change while the process is running.
+func (r *NodeRegistry) RunChainListFiltered(ctx context.Context, filter DiscoveryFilter) {
+	r.runChainList(ctx, filter)
+}
+
+func (r *NodeRegistry) runChainList(ctx context.Context, filter DiscoveryFilter) {
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var wg sync.WaitGroup
-	wg.Go(func() { runChainListSchedule(ctx, func(ctx context.Context) { r.refreshOpenChainBench(ctx, client) }) })
-	wg.Go(func() { runChainListSchedule(ctx, func(ctx context.Context) { r.refreshCompareNodes(ctx, client) }) })
+	wg.Go(func() {
+		runChainListSchedule(ctx, func(ctx context.Context) { r.refreshOpenChainBenchFiltered(ctx, client, filter) })
+	})
+	wg.Go(func() {
+		runChainListSchedule(ctx, func(ctx context.Context) { r.refreshCompareNodesFiltered(ctx, client, filter) })
+	})
 	defer wg.Wait()
 	runChainListSchedule(ctx, func(ctx context.Context) {
 		round, cancel := context.WithTimeout(ctx, 15*time.Minute)
-		count, err := r.refreshChainList(round, client, chainListURL, chains.ProbePublicRPC)
+		count, err := r.refreshChainListFiltered(round, client, chainListURL, chains.ProbePublicRPC, filter)
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -126,11 +145,29 @@ type observation struct {
 }
 
 func (r *NodeRegistry) refreshChainList(ctx context.Context, client *http.Client, address string, probe func(context.Context, chains.Network) (int64, error)) (int, error) {
+	return r.refreshChainListFiltered(ctx, client, address, probe, nil)
+}
+
+func (r *NodeRegistry) refreshChainListFiltered(ctx context.Context, client *http.Client, address string, probe func(context.Context, chains.Network) (int64, error), filter DiscoveryFilter) (int, error) {
 	candidates, err := fetchChainList(ctx, client, address)
 	if err != nil {
 		return 0, err
 	}
+	candidates = filterDiscoveryCandidates(candidates, filter)
 	return r.refreshCandidates(ctx, "chainlist", "", candidates, probe)
+}
+
+func filterDiscoveryCandidates(candidates []NodeEndpoint, filter DiscoveryFilter) []NodeEndpoint {
+	if filter == nil {
+		return candidates
+	}
+	filtered := candidates[:0]
+	for _, candidate := range candidates {
+		if filter(candidate.Network) {
+			filtered = append(filtered, candidate)
+		}
+	}
+	return filtered
 }
 
 func (r *NodeRegistry) refreshCandidates(ctx context.Context, origin, network string, candidates []NodeEndpoint, probe func(context.Context, chains.Network) (int64, error)) (int, error) {

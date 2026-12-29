@@ -39,6 +39,10 @@ func compareSlug(network string) string {
 }
 
 func (r *NodeRegistry) refreshCompareNodes(ctx context.Context, client *http.Client) {
+	r.refreshCompareNodesFiltered(ctx, client, nil)
+}
+
+func (r *NodeRegistry) refreshCompareNodesFiltered(ctx context.Context, client *http.Client, filter DiscoveryFilter) {
 	// Independent chains progress concurrently, with at most 16 candidate probes.
 	jobs := make(chan string)
 	var wg sync.WaitGroup
@@ -56,6 +60,9 @@ func (r *NodeRegistry) refreshCompareNodes(ctx context.Context, client *http.Cli
 		})
 	}
 	for _, name := range compareNetworks() {
+		if filter != nil && !filter(name) {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			close(jobs)
