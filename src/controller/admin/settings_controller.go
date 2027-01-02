@@ -6,6 +6,7 @@ import (
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"io"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -376,7 +377,7 @@ type RateRefreshRequest struct {
 
 // RateStatus returns the effective rate configuration and persisted cache.
 // @Summary      Get rate cache status
-// @Description  Returns effective auto/fixed settings and the last persisted refresh state for every cached base currency.
+// @Description  Returns effective auto/fixed settings and refresh state for configured currencies and currencies used by orders.
 // @Tags         Admin Settings
 // @Security     AdminJWT
 // @Produce      json
@@ -384,12 +385,66 @@ type RateRefreshRequest struct {
 // @Failure      400 {object} response.ApiResponse
 // @Router       /admin/api/v1/settings/rate/status [get]
 func (c *BaseAdminController) RateStatus(ctx echo.Context) error {
-	return c.SucJson(ctx, config.GetRateStatus())
+	status := config.GetRateStatus()
+	bases, err := rateBasesInUse(status)
+	if err != nil {
+		return c.FailJson(ctx, err)
+	}
+	used := make(map[string]struct{}, len(bases))
+	for _, base := range bases {
+		used[base] = struct{}{}
+	}
+	cached := make(map[string]config.RateBaseStatus, len(status.Bases))
+	for _, base := range status.Bases {
+		cached[base.Base] = base
+	}
+	filtered := make([]config.RateBaseStatus, 0, len(used))
+	for _, base := range bases {
+		if snapshot, ok := cached[base]; ok {
+			filtered = append(filtered, snapshot)
+		} else if status.Mode == config.RateModeAuto {
+			filtered = append(filtered, config.RateBaseStatus{Base: base, Rates: map[string]float64{}, IsStale: true})
+		}
+	}
+	status.Bases = filtered
+	return c.SucJson(ctx, status)
+}
+
+// rateBasesInUse is the bounded default set for status and manual refresh:
+// explicit fixed-rate configuration and currencies used by orders. Historical
+// cache-only rows remain persisted but are not shown or retried by default.
+func rateBasesInUse(status config.RateStatus) ([]string, error) {
+	set := make(map[string]struct{})
+	add := func(base string) {
+		base = strings.ToLower(strings.TrimSpace(base))
+		if validRateBase(base) {
+			set[base] = struct{}{}
+		}
+	}
+	for _, base := range config.ConfiguredRateBases() {
+		add(base)
+	}
+	currencies, err := data.ListOrderCurrencies()
+	if err != nil {
+		return nil, err
+	}
+	for _, currency := range currencies {
+		add(currency)
+	}
+	if len(set) == 0 {
+		set["cny"] = struct{}{}
+	}
+	bases := make([]string, 0, len(set))
+	for base := range set {
+		bases = append(bases, base)
+	}
+	sort.Strings(bases)
+	return bases, nil
 }
 
 // RefreshRates forces one or more base-currency cache refreshes.
 // @Summary      Refresh external rate cache
-// @Description  Forces refreshes for the requested base currencies. With an empty body, refreshes known cached/configured bases and falls back to CNY. Per-base API failures are returned as result rows while prior successful rates remain cached. Successful partial responses update returned coins and retain previously successful coins omitted by the provider.
+// @Description  Forces refreshes for the requested base currencies. With an empty body, refreshes only configured bases and currencies used by orders; historical cache-only entries are ignored. Per-base API failures are returned as result rows while prior successful rates remain cached. Successful partial responses update returned coins and retain previously successful coins omitted by the provider.
 // @Tags         Admin Settings
 // @Security     AdminJWT
 // @Accept       json
@@ -406,7 +461,11 @@ func (c *BaseAdminController) RefreshRates(ctx echo.Context) error {
 	bases := req.Bases
 	useKnownBases := len(bases) == 0
 	if useKnownBases {
-		bases = config.KnownRateBases()
+		var err error
+		bases, err = rateBasesInUse(config.GetRateStatus())
+		if err != nil {
+			return c.FailJson(ctx, err)
+		}
 	}
 	if !useKnownBases && len(bases) > 20 {
 		return c.FailJson(ctx, constant.ParamsMarshalErr)

@@ -3760,10 +3760,11 @@ paths:
       consumes:
       - application/json
       description: Forces refreshes for the requested base currencies. With an empty
-        body, refreshes known cached/configured bases and falls back to CNY. Per-base
-        API failures are returned as result rows while prior successful rates remain
-        cached. Successful partial responses update returned coins and retain previously
-        successful coins omitted by the provider.
+        body, refreshes only configured bases and currencies used by orders; historical
+        cache-only entries are ignored. Per-base API failures are returned as result
+        rows while prior successful rates remain cached. Successful partial responses
+        update returned coins and retain previously successful coins omitted by the
+        provider.
       parameters:
       - description: Optional base currencies
         in: body
@@ -3795,8 +3796,8 @@ paths:
       - Admin Settings
   /admin/api/v1/settings/rate/status:
     get:
-      description: Returns effective auto/fixed settings and the last persisted refresh
-        state for every cached base currency.
+      description: Returns effective auto/fixed settings and refresh state for configured
+        currencies and currencies used by orders.
       produces:
       - application/json
       responses:

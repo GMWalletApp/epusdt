@@ -293,6 +293,31 @@ func KnownRateBases() []string {
 	return bases
 }
 
+// ConfiguredRateBases returns bases explicitly present in the fixed-rate
+// configuration. Callers can combine these with currencies used by orders
+// without treating every historical cache row as an active currency.
+func ConfiguredRateBases() []string {
+	var rates map[string]map[string]float64
+	if json.Unmarshal([]byte(settingsForcedRateList()), &rates) != nil {
+		return nil
+	}
+	set := make(map[string]struct{}, len(rates))
+	for base, coins := range rates {
+		for _, rate := range coins {
+			if normalized := normalizeRateKey(base); normalized != "" && rate > 0 {
+				set[normalized] = struct{}{}
+				break
+			}
+		}
+	}
+	bases := make([]string, 0, len(set))
+	for base := range set {
+		bases = append(bases, base)
+	}
+	sort.Strings(bases)
+	return bases
+}
+
 func ResetRateCacheRuntime() {
 	rateCacheMu.Lock()
 	rateCacheMemory = make(map[string]RateCacheSnapshot)
